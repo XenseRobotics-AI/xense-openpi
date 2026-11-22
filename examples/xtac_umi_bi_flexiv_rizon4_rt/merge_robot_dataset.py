@@ -10,7 +10,7 @@ The two sources order the same 20 state/action dims differently::
     UMI    [left_tcp(9), left_gripper.pos, right_tcp(9), right_gripper.pos]
     robot  [left_tcp(9), right_tcp(9), left_gripper.pos, right_gripper.pos]
 
-``LeRobotXtacUmiDataConfig`` reads the UMI order, so the robot dims are moved into it.
+``LeRobotXtacUmiRebasedDataConfig`` reads the UMI order, so the robot dims are moved into it.
 Each dim is found by its feature name in ``meta/info.json``, and the two sources must have
 the same names. The robot values are not changed otherwise: they are true robot poses,
 so there is nothing to re-base.

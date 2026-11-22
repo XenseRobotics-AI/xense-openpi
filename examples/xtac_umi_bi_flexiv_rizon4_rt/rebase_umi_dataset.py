@@ -24,7 +24,7 @@ single-frame step larger than ``max_step_m`` / ``max_step_deg`` that does not co
 
 Input may be 20D (hands), 29D (hands + headset), or 41D (hands + headset + TCP velocities).
 Output: a new LeRobot v3 dataset. state/action keep the per-side-grouped 20D layout
-that ``LeRobotXtacUmiDataConfig`` reads; the headset pose and TCP velocities are dropped.
+that ``LeRobotXtacUmiRebasedDataConfig`` reads. The headset pose and TCP velocities are dropped.
 Videos are hard-linked. Provenance (homes, each episode's anchors and yaw, dropped episodes)
 goes to ``meta/rebase.json``.
 

@@ -28,7 +28,7 @@ weight_loader:
   type: CheckpointWeightLoader
   params_path: gs://openpi-assets/checkpoints/pi05_base/params
 data:
-  type: LeRobotXtacUmiDataConfig
+  type: LeRobotXtacUmiRebasedDataConfig
   repo_id: Xense/xtac-umi-g1-pick-place-261119-fwd04-plus-real-1119-head
   use_head_camera: true
   head_camera_key: observation.images.head

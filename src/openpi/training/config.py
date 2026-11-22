@@ -26,6 +26,7 @@ import openpi.policies.bi_elite_policy as bi_elite_policy
 import openpi.policies.bi_flexiv_policy as bi_flexiv_policy
 import openpi.policies.dobot_nova5_policy as dobot_nova5_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.xtac_umi_frame_relative_policy as xtac_umi_frame_relative_policy
 import openpi.policies.xtac_umi_policy as xtac_umi_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
@@ -106,6 +107,15 @@ class DataConfig:
     # sequence is defined by the `action_horizon` field in the model config. This should be adjusted if your
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
+    # Dataset keys loaded as two frames, ``[t - 1, t]``, instead of one: for transforms that
+    # need the previous observation (e.g. xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses).
+    # At an episode's first frame LeRobot clamps t - 1 to the frame itself.
+    previous_state_keys: Sequence[str] = ()
+    # What the extra frame of previous_state_keys is. "previous_frame": 1/fps earlier,
+    # clamped to the episode's first frame (frame-relative motion). "episode_start": the
+    # episode's own first frame (state relative to where the episode began). Video is not
+    # requested for the latter: only the state parquet column is needed.
+    state_anchor: Literal["previous_frame", "episode_start"] = "previous_frame"
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
@@ -128,6 +138,15 @@ class DataConfig:
     required_scalar_keys: tuple[str, ...] = ()  # Boolean or real numeric scalars.
     # None for data configs outside XTac-UMI.
     xtac_umi_head_camera: XtacUmiHeadCameraConfig | None = None
+    # Which XTac-UMI policy this config builds: "rebased" or "frame_relative". None for data
+    # configs outside XTac-UMI. `checkpoints.xtac_umi_policy_description` records it in the
+    # checkpoint, and policy_config refuses a serve config that resolves to another policy.
+    xtac_umi_policy: Literal["rebased", "frame_relative"] | None = None
+    # Whether the head pose (the trailing 9D of a G1 recording) is part of state and actions.
+    xtac_umi_use_head_pose: bool = False
+    # The model config's action horizon, copied by create() so the checkpoint advertises the
+    # chunk length the model actually produces.
+    xtac_umi_action_horizon: int | None = None
 
 
 DATASET_ROOT_ENV = "OPENPI_LEROBOT_DATASET_ROOT"
@@ -464,7 +483,7 @@ class LeRobotBiFlexivDataConfig(DataConfigFactory):
         left_tcp.{x, y, z, r1-r6} (dims 0-8) + right_tcp.{x, y, z, r1-r6} (dims 9-17)
         + left_gripper.pos (dim 18) + right_gripper.pos (dim 19)
 
-    Note this is NOT the per-side-grouped order `LeRobotXtacUmiDataConfig` uses,
+    Note this is NOT the per-side-grouped order `LeRobotXtacUmiRebasedDataConfig` uses,
     which keeps each side's gripper next to its TCP (dims 9 and 19).
 
     Cameras: head, left_wrist, right_wrist.
@@ -754,34 +773,16 @@ class LeRobotRebotB601DataConfig(LeRobotDobotNova5DataConfig):
 
 
 @dataclasses.dataclass(frozen=True)
-class LeRobotXtacUmiDataConfig(DataConfigFactory):
-    """
-    Data config for XTac-UMI bimanual datasets in LeRobot format (TacVerse/taccap-g1-*).
+class _XtacUmiSharedDataConfig(DataConfigFactory):
+    """Head view, validity mask and repack shared by both XTac-UMI factories.
 
-    State/action format (20D, Cartesian with 6D rotation), in the recording rig's
-    own per-side-grouped feature order:
-        left_tcp.{x, y, z, r1-r6} (dims 0-8) + left_gripper.pos (dim 9)
-        right_tcp.{x, y, z, r1-r6} (dims 10-18) + right_gripper.pos (dim 19)
-
-    Note this differs from `LeRobotBiFlexivDataConfig`, which groups both TCPs
-    first and both grippers last. Nothing regroups the dims: the Flexiv
-    deployment example assembles its state vector per-side-grouped to match
-    (examples/xtac_umi_bi_flexiv_rizon4_rt).
-
-    Handheld UMI recordings have only left_wrist and right_wrist cameras. A robot
-    dataset with a head view can enable `use_head_camera` and select its head
-    video with `head_camera_key`. Mixed datasets can also set `head_valid_key`
-    to mask the head view on UMI samples. The masked base_0_rgb slot is black.
-
-    The model sees the absolute 20D TCP state, so the poses must already be in the
-    robot's frame: the dataset has to be re-based onto the arms' start TCPs first
-    (examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py; its output is 20D
-    and in the Flexiv TCP convention). Raw 29D and 41D recordings, whose poses are
-    relative to the headset at record start, are rejected by XtacUmiStateActions.
+    Deliberately not registered and not a YAML type: the action encoding is what must never
+    be mixed up between the two policies, so it lives in the two concrete factories below.
+    Everything they genuinely have in common — which dataset columns are requested, how they
+    are repacked, and what the checkpoint records about the head view — lives here so the
+    two cannot drift apart.
     """
 
-    # Delta-encode the TCP dims against the current state; the gripper dims stay absolute.
-    use_delta_cartesian_actions: bool = True
     # If True, the dataset must declare the head video and valid frames fill base_0_rgb.
     use_head_camera: bool = False
     # Source video feature for base_0_rgb; the key depends on the dataset.
@@ -794,31 +795,14 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
     # Action keys that will be used to read the action sequence from the dataset.
     action_sequence_keys: Sequence[str] = ("action",)
 
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+    def _validate_head_camera(self) -> None:
         if self.head_valid_key is not None and not self.use_head_camera:
             raise ValueError("head_valid_key requires use_head_camera=True.")
 
-        data_transforms = _transforms.Group(
-            inputs=[
-                xtac_umi_policy.XtacUmiStateActions(),
-                xtac_umi_policy.XtacUmiInputs(use_head_camera=self.use_head_camera),
-            ],
-            outputs=[xtac_umi_policy.XtacUmiOutputs()],
-        )
-
-        if self.use_delta_cartesian_actions:
-            # Per-side-grouped: TCP dims (0-8, 10-18) become deltas w.r.t. the current
-            # state; the two gripper dims (9, 19) stay absolute.
-            delta_action_mask = _transforms.make_bool_mask(9, -1, 9, -1)
-            data_transforms = data_transforms.push(
-                inputs=[_transforms.DeltaActions(delta_action_mask)],
-                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
-            )
-
-        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
-
-        base_config = self.create_base_config(assets_dirs, model_config)
+    def _repack_and_requirements(
+        self, base_config: DataConfig
+    ) -> tuple[_transforms.Group, tuple[str, ...], tuple[str, ...], XtacUmiHeadCameraConfig]:
+        """The repack transform, the dataset columns it needs, and the effective head settings."""
         required_video_keys = tuple(base_config.required_video_keys)
         required_scalar_keys = tuple(base_config.required_scalar_keys)
         head_camera_key = self.head_camera_key if self.use_head_camera else None
@@ -840,15 +824,159 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
             repack["head_valid"] = self.head_valid_key
             required_scalar_keys += (self.head_valid_key,)
 
+        return (
+            _transforms.Group(inputs=[_transforms.RepackTransform(repack)]),
+            required_video_keys,
+            required_scalar_keys,
+            XtacUmiHeadCameraConfig(self.use_head_camera, head_camera_key, self.head_valid_key),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotXtacUmiRebasedDataConfig(_XtacUmiSharedDataConfig):
+    """
+    XTac-UMI bimanual data re-based onto the robot's start TCPs (TacVerse/taccap-g1-*).
+
+    State/action format (20D, Cartesian with 6D rotation), in the recording rig's
+    own per-side-grouped feature order:
+        left_tcp.{x, y, z, r1-r6} (dims 0-8) + left_gripper.pos (dim 9)
+        right_tcp.{x, y, z, r1-r6} (dims 10-18) + right_gripper.pos (dim 19)
+
+    Note this differs from `LeRobotBiFlexivDataConfig`, which groups both TCPs
+    first and both grippers last. Nothing regroups the dims: the Flexiv
+    deployment example assembles its state vector per-side-grouped to match
+    (examples/xtac_umi_bi_flexiv_rizon4_rt).
+
+    The model sees the absolute 20D TCP state, so the poses must already be in the
+    robot's frame: the dataset has to be re-based onto the arms' start TCPs first
+    (examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py; its output is 20D
+    and in the Flexiv TCP convention). Raw 29D and 41D recordings, whose poses are
+    relative to the headset at record start, are rejected by XtacUmiStateActions.
+
+    For recordings kept in their own (Pico world) frame, use
+    `LeRobotXtacUmiFrameRelativeDataConfig` instead: this factory cannot express
+    frame-relative poses, and no flag on it selects another action encoding.
+    """
+
+    # Delta-encode the TCP dims against the current state; the gripper dims stay absolute.
+    use_delta_cartesian_actions: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        self._validate_head_camera()
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                xtac_umi_policy.XtacUmiStateActions(),
+                xtac_umi_policy.XtacUmiInputs(use_head_camera=self.use_head_camera),
+            ],
+            outputs=[xtac_umi_policy.XtacUmiOutputs()],
+        )
+
+        if self.use_delta_cartesian_actions:
+            # Per-side-grouped: TCP dims (0-8, 10-18) become deltas w.r.t. the current
+            # state; the two gripper dims (9, 19) stay absolute.
+            delta_action_mask = _transforms.make_bool_mask(9, -1, 9, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        base_config = self.create_base_config(assets_dirs, model_config)
+        repack_transforms, required_video_keys, required_scalar_keys, head_camera = self._repack_and_requirements(
+            base_config
+        )
+
         return dataclasses.replace(
             base_config,
-            repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform(repack)]),
+            repack_transforms=repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
             required_video_keys=required_video_keys,
             required_scalar_keys=required_scalar_keys,
-            xtac_umi_head_camera=XtacUmiHeadCameraConfig(self.use_head_camera, head_camera_key, self.head_valid_key),
+            xtac_umi_head_camera=head_camera,
+            previous_state_keys=(),
+            xtac_umi_policy="rebased",
+            xtac_umi_use_head_pose=False,
+            xtac_umi_action_horizon=model_config.action_horizon,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotXtacUmiFrameRelativeDataConfig(_XtacUmiSharedDataConfig):
+    """
+    XTac-UMI bimanual data kept in the recording's own frame; the model sees motion.
+
+    Recordings stay in the Pico world frame (fixed at record start: z up against gravity,
+    x forward, y left from the headset), which has nothing to do with a robot base. State
+    and actions are therefore rewritten relative to an anchor, `inv(T_anchor) @ T`, for
+    every pose (both TCPs, and the head pose with `use_head_pose`); gripper openings stay
+    absolute. Actions are chained, each step relative to the one before, so no coordinate
+    of the Pico world frame reaches the model.
+
+    The anchor frame is loaded alongside the current one through
+    `DataConfig.previous_state_keys`; see `DataConfig.state_anchor` for the two anchors.
+    """
+
+    # G1 recordings append a 9D headset pose to the 20D hands. False (default) drops it and
+    # trains the hands only; True keeps all 29D (G1 recordings only).
+    use_head_pose: bool = False
+    # What the model's state is relative to: the previous frame (per-step motion) or the
+    # episode's first frame (progress and position since the episode began). The latter
+    # gives the model absolute-within-episode information the per-step form cannot, while
+    # still cancelling the Pico world origin. Actions are chained either way.
+    state_anchor: Literal["previous_frame", "episode_start"] = "episode_start"
+
+    def _validate_state_anchor(self) -> None:
+        # YAML passes strings straight through (the Literal annotation is not enforced at
+        # load time), so an unknown anchor has to fail here rather than deep in the loader.
+        if self.state_anchor not in ("previous_frame", "episode_start"):
+            raise ValueError(f"state_anchor must be 'previous_frame' or 'episode_start'; got {self.state_anchor!r}.")
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        self._validate_head_camera()
+        self._validate_state_anchor()
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                xtac_umi_frame_relative_policy.XtacUmiStateActions(use_head_pose=self.use_head_pose),
+                xtac_umi_policy.XtacUmiInputs(use_head_camera=self.use_head_camera),
+            ],
+            outputs=[xtac_umi_policy.XtacUmiOutputs(action_dim=29 if self.use_head_pose else 20)],
+        )
+        # push() puts the output transform first, so the model's chunk is chained back onto
+        # the stashed absolute state before it is trimmed to the policy's action dim.
+        data_transforms = data_transforms.push(
+            inputs=[xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses(state_anchor=self.state_anchor)],
+            outputs=[xtac_umi_frame_relative_policy.XtacUmiFrameAbsolutePoses()],
+        )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        base_config = self.create_base_config(assets_dirs, model_config)
+        repack_transforms, required_video_keys, required_scalar_keys, head_camera = self._repack_and_requirements(
+            base_config
+        )
+
+        return dataclasses.replace(
+            base_config,
+            repack_transforms=repack_transforms,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+            # The anchor frame is read from the state parquet column, never from video.
+            previous_state_keys=("observation.state",),
+            state_anchor=self.state_anchor,
+            required_video_keys=required_video_keys,
+            required_scalar_keys=required_scalar_keys,
+            xtac_umi_head_camera=head_camera,
+            xtac_umi_policy="frame_relative",
+            xtac_umi_use_head_pose=self.use_head_pose,
+            xtac_umi_action_horizon=model_config.action_horizon,
         )
 
 

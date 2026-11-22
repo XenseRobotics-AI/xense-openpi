@@ -326,6 +326,138 @@ def _validate_required_features(
             raise feature_error(key, "a boolean or numeric scalar feature with shape (1,)", "required_scalar_keys")
 
 
+def _parquet_columns(dataset: Dataset) -> typing.Any:
+    """LeRobot's parquet-backed ``datasets.Dataset``: the ``hf_dataset`` it loads when constructed.
+
+    ``hf_dataset[key]`` is a ``datasets.Column`` in datasets 4.x, so indexing it with one row reads
+    that row of that column. LeRobot sets ``hf_transform_to_torch`` on the dataset, and a custom
+    format makes even a one-column read fetch and transform the whole row, so FirstFrameAnchor
+    reads through ``with_format`` views instead: the same arrow table, one column, no row transform.
+    """
+    columns = getattr(dataset, "hf_dataset", None)
+    if columns is None:
+        # The separate-reader variant of LeRobot keeps the Arrow table on its reader.
+        columns = getattr(getattr(dataset, "reader", None), "hf_dataset", None)
+    if columns is None:
+        raise ValueError(
+            "state_anchor='episode_start' needs a dataset that exposes its parquet columns (hf_dataset); "
+            f"got {type(dataset).__name__}."
+        )
+    return columns
+
+
+class FirstFrameAnchor:
+    """Dataset wrapper that fills the anchor slot of ``previous_state_keys`` with the episode's first frame.
+
+    ``state_anchor="episode_start"``: every sample's state is ``[T_0, T_t]``, so the transforms can
+    express the state as the pose since the episode began. ``lerobot_delta_timestamps`` asks LeRobot
+    for one frame of those keys, so the pair is built here, once the sample is loaded.
+
+    The anchor is read from the dataset's state column only: asking the dataset for the episode's
+    first row would decode that row's video a second time, once per sample. Rows of one episode are
+    contiguous in a LeRobot dataset, so an episode's first row is where ``episode_index`` changes;
+    one anchor is read per episode and cached. The wrapped dataset yields torch tensors for the
+    anchored keys, as LeRobot's ``hf_transform_to_torch`` does.
+    """
+
+    def __init__(self, dataset: Dataset, state_keys: Sequence[str] | str = "observation.state"):
+        self._dataset = dataset
+        self._state_keys = (state_keys,) if isinstance(state_keys, str) else tuple(state_keys)
+        if not self._state_keys:
+            raise ValueError("FirstFrameAnchor needs at least one state key to anchor.")
+
+        columns = _parquet_columns(dataset)
+        # One row of one column per anchor read, without LeRobot's whole-row transform.
+        self._columns = columns.with_format(None)
+        episode_index = self._read_episode_index(columns)
+        if np.any(episode_index[1:] < episode_index[:-1]):
+            raise ValueError(
+                "state_anchor='episode_start' needs episodes stored contiguously and in order, but the "
+                "dataset's episode_index is not sorted."
+            )
+        # Keep only the episode boundaries in each dataloader worker.
+        self._first_rows = np.r_[0, np.flatnonzero(episode_index[1:] != episode_index[:-1]) + 1]
+        # One anchor read per episode, not per sample.
+        self._anchors: dict[int, dict[str, torch.Tensor]] = {}
+
+    @staticmethod
+    def _read_episode_index(columns: typing.Any) -> np.ndarray:
+        try:
+            # An arrow-formatted Column slice stays a pyarrow array: one column, no Python object
+            # per frame, and it still follows the dataset's row selection (unlike ``Dataset.data``).
+            episode_index = columns.with_format("arrow")["episode_index"][:]
+        except KeyError as exc:
+            raise ValueError(
+                "state_anchor='episode_start' needs the dataset's episode_index column; the configured "
+                "repack_transforms must keep it."
+            ) from exc
+        return episode_index.to_numpy(zero_copy_only=False)
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    def _anchor_states(self, first_row: int) -> dict[str, torch.Tensor]:
+        anchors = self._anchors.get(first_row)
+        if anchors is None:
+            # ``column[row]``: that row of that column, so no video and no other column is read.
+            anchors = {key: torch.as_tensor(self._columns[key][first_row]) for key in self._state_keys}
+            self._anchors[first_row] = anchors
+        return anchors
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        row = int(index)
+        sample = dict(self._dataset[row])
+        if row < 0:
+            row += len(self)
+        position = self._first_rows.searchsorted(row, side="right") - 1
+        anchors = self._anchor_states(int(self._first_rows[position]))
+        for key in self._state_keys:
+            sample[key] = torch.stack((anchors[key], sample[key]))
+        return sample
+
+
+def lerobot_delta_timestamps(
+    data_config: _config.DataConfig, action_horizon: int, fps: float
+) -> dict[str, list[float]]:
+    """Frames LeRobot loads per sample: an action horizon for the action keys, and the
+    previous plus the current frame for ``previous_state_keys``.
+
+    ``state_anchor="episode_start"`` asks for no extra frame: LeRobot would also query the video
+    around the earlier timestamp, and that anchor is the episode's own first frame, which
+    FirstFrameAnchor reads from the state column after the sample is loaded.
+    """
+    if data_config.state_anchor not in ("previous_frame", "episode_start"):
+        raise ValueError(f"state_anchor must be 'previous_frame' or 'episode_start'; got {data_config.state_anchor!r}.")
+
+    delta_timestamps = {key: [t / fps for t in range(action_horizon)] for key in data_config.action_sequence_keys}
+    for key in data_config.previous_state_keys:
+        if key in delta_timestamps:
+            raise ValueError(f"{key!r} is both an action sequence key and a previous-state key.")
+        if data_config.state_anchor == "previous_frame":
+            delta_timestamps[key] = [-1 / fps, 0.0]
+    return delta_timestamps
+
+
+def _validate_previous_state_keys(
+    dataset_meta: lerobot_dataset.LeRobotDatasetMetadata, data_config: _config.DataConfig
+) -> None:
+    """previous_state_keys must be declared non-video columns: their anchor frame comes from parquet."""
+    previous = tuple(data_config.previous_state_keys)
+    if not previous:
+        return
+
+    if video := sorted(set(previous) & set(getattr(dataset_meta, "video_keys", ()))):
+        raise ValueError(
+            f"previous_state_keys {video} are video streams; their anchor frame is read from the parquet "
+            "state column, so only non-video columns can be anchored."
+        )
+    if missing := [key for key in previous if key not in getattr(dataset_meta, "features", {})]:
+        raise ValueError(
+            f"LeRobot dataset {dataset_meta.repo_id!r}: previous_state_keys {missing} are not declared "
+            "features. Use a dataset with a matching feature or update `previous_state_keys`."
+        )
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig,
     action_horizon: int,
@@ -342,18 +474,21 @@ def create_torch_dataset(
     logging.info(f"LeRobot dataset {repo_id!r}: root={dataset_root or '<LeRobot default cache>'}")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=dataset_root)
     _validate_required_features(dataset_meta, data_config)
+    _validate_previous_state_keys(dataset_meta, data_config)
     dataset = SelectiveVideoLeRobotDataset(
         data_config.repo_id,
         root=dataset_root,
         video_backend=data_config.video_backend,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
+        delta_timestamps=lerobot_delta_timestamps(data_config, action_horizon, dataset_meta.fps),
         # Increase tolerance_s slightly to handle floating-point precision issues in video timestamps.
         # The default 1e-4 can fail when timestamp differences are exactly at the boundary.
         tolerance_s=1e-2,
     )
     dataset.decode_video_keys = _resolve_decode_video_keys(data_config, dataset_meta.video_keys)
+
+    if data_config.previous_state_keys and data_config.state_anchor == "episode_start":
+        # Runs before prompt_from_task so the wrapped dataset is the one training iterates.
+        dataset = FirstFrameAnchor(dataset, state_keys=data_config.previous_state_keys)
 
     if data_config.prompt_from_task:
         # Convert v3.0 tasks DataFrame to v2.1 compatible dict format

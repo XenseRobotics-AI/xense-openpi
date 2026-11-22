@@ -30,7 +30,7 @@ weight_loader:
   type: CheckpointWeightLoader
   params_path: gs://openpi-assets/checkpoints/pi05_base/params
 data:
-  type: LeRobotXtacUmiDataConfig
+  type: LeRobotXtacUmiRebasedDataConfig
   repo_id: Xense/xtac-umi-g1-pick-place-261119-fwd04
   # The robot has no view matching the moving headset eyes; base_0_rgb is masked out.
   use_head_camera: false

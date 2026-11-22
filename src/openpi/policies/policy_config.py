@@ -14,10 +14,13 @@ from openpi.training import config as _config
 import openpi.transforms as transforms
 
 
-def _check_xtac_head_camera(checkpoint_dir: pathlib.Path, train_config: _config.TrainConfig) -> None:
-    if not isinstance(train_config.data, _config.LeRobotXtacUmiDataConfig):
-        return
+def _same_setting(recorded: Any, expected: Any) -> bool:
+    # True == 1 in Python, so the types are compared as well: a checkpoint that recorded 1 for
+    # a boolean setting must not pass as the boolean the serve config resolves to.
+    return type(recorded) is type(expected) and recorded == expected
 
+
+def _check_xtac_head_camera(checkpoint_dir: pathlib.Path, data_config: _config.DataConfig) -> None:
     sidecar = checkpoint_dir / "assets" / "xtac_umi_head_camera.json"
     try:
         contents = sidecar.read_text(encoding="utf-8")
@@ -35,7 +38,8 @@ def _check_xtac_head_camera(checkpoint_dir: pathlib.Path, train_config: _config.
     if not isinstance(trained_use_head_camera, bool):
         raise ValueError(f"Expected a boolean use_head_camera in {sidecar}")
 
-    serve_use_head_camera = train_config.data.use_head_camera
+    head_camera = data_config.xtac_umi_head_camera
+    serve_use_head_camera = head_camera.use_head_camera if head_camera is not None else False
     if trained_use_head_camera != serve_use_head_camera:
         raise ValueError(
             f"XTac-UMI checkpoint {checkpoint_dir} was trained with use_head_camera={trained_use_head_camera}, "
@@ -43,13 +47,67 @@ def _check_xtac_head_camera(checkpoint_dir: pathlib.Path, train_config: _config.
         )
 
 
-def _policy_metadata(train_config: _config.TrainConfig) -> dict[str, Any] | None:
-    if not isinstance(train_config.data, _config.LeRobotXtacUmiDataConfig):
+def _check_xtac_umi_policy_asset(checkpoint_dir: pathlib.Path, expected: dict[str, Any]) -> None:
+    sidecar = checkpoint_dir / "assets" / _checkpoints.XTAC_UMI_POLICY_ASSET
+    try:
+        contents = sidecar.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        logging.warning("Legacy XTac-UMI checkpoint %s has no recorded xtac_umi_policy settings.", checkpoint_dir)
+        return
+
+    try:
+        recorded = json.loads(contents)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid XTac-UMI policy metadata in {sidecar}: {error}") from error
+    if not isinstance(recorded, dict):
+        raise ValueError(f"Expected a JSON object in {sidecar}")
+
+    for key, value in expected.items():
+        if key not in recorded:
+            raise ValueError(f"Missing {key} in {sidecar}")
+        if not _same_setting(recorded[key], value):
+            raise ValueError(
+                f"XTac-UMI checkpoint {checkpoint_dir} was trained with {key}={recorded[key]!r}, "
+                f"but the serve config resolves to {key}={value!r}."
+            )
+    unexpected = sorted(set(recorded) - set(expected))
+    if unexpected:
+        raise ValueError(f"Unexpected keys {unexpected} in {sidecar}")
+
+
+def _check_xtac_umi_policy(
+    checkpoint_dir: pathlib.Path, train_config: _config.TrainConfig, data_config: _config.DataConfig
+) -> None:
+    """Fail before any weights are read when the checkpoint was trained with other XTac-UMI settings."""
+    expected = _checkpoints.xtac_umi_policy_description(data_config)
+    if expected is None:
+        return
+
+    # create() copies the horizon from the model config; a mismatch would advertise a chunk
+    # length the model never produces.
+    model_horizon = train_config.model.action_horizon
+    if data_config.xtac_umi_action_horizon != model_horizon:
+        raise ValueError(
+            f"XTac-UMI data config resolves to action_horizon={data_config.xtac_umi_action_horizon}, "
+            f"but the model produces {model_horizon}-step chunks."
+        )
+
+    _check_xtac_umi_policy_asset(checkpoint_dir, expected)
+    _check_xtac_head_camera(checkpoint_dir, data_config)
+
+
+def _policy_metadata(train_config: _config.TrainConfig, data_config: _config.DataConfig) -> dict[str, Any] | None:
+    description = _checkpoints.xtac_umi_policy_description(data_config)
+    if description is None:
         return train_config.policy_metadata
-    return {
-        **(train_config.policy_metadata or {}),
-        "xtac_umi_use_head_camera": train_config.data.use_head_camera,
-    }
+    metadata = {**(train_config.policy_metadata or {}), **description}
+    # Guards training/deployment agreement only; clients do not read it.
+    metadata.pop("use_delta_actions", None)
+    if description["xtac_umi_policy"] != "frame_relative":
+        # A rebased policy has no anchor: drop a stale key the serve YAML may still carry, so the
+        # metadata never advertises one next to a single-frame policy.
+        metadata.pop("state_anchor", None)
+    return metadata
 
 
 def create_trained_policy(
@@ -83,7 +141,11 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
-    _check_xtac_head_camera(checkpoint_dir, train_config)
+    # The data config is what the policy will actually run with, so it is built before the model
+    # is loaded: a checkpoint trained with other XTac-UMI settings must fail before any weights
+    # are read. It is created exactly once and reused for the transforms and the metadata below.
+    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
+    _check_xtac_umi_policy(checkpoint_dir, train_config, data_config)
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
@@ -95,7 +157,6 @@ def create_trained_policy(
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
-    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
     if norm_stats is None:
         # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
         # that the policy is using the same normalization stats as the original training process.
@@ -128,7 +189,7 @@ def create_trained_policy(
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=_policy_metadata(train_config),
+        metadata=_policy_metadata(train_config, data_config),
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
     )

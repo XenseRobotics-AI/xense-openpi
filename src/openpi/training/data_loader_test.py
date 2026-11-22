@@ -4,8 +4,10 @@ import re
 from types import SimpleNamespace
 import unittest.mock
 
+import datasets
 import jax
 import lerobot.datasets.lerobot_dataset as lerobot_dataset
+from lerobot.datasets.utils import hf_transform_to_torch
 import pytest
 import torch
 
@@ -226,7 +228,7 @@ _HEAD_VALID_KEY = "observation.head_valid"
 @pytest.fixture
 def xtac_head_data_config(tmp_path, monkeypatch):
     monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
-    factory = _config.LeRobotXtacUmiDataConfig(use_head_camera=True, head_valid_key=_HEAD_VALID_KEY)
+    factory = _config.LeRobotXtacUmiRebasedDataConfig(use_head_camera=True, head_valid_key=_HEAD_VALID_KEY)
     return factory.create(tmp_path, pi0_config.Pi0Config())
 
 
@@ -483,3 +485,190 @@ def test_torch_data_loader_keeps_an_explicit_sampler():
 
     # The PyTorch DDP path passes its own DistributedSampler; we must not override it.
     assert loader.torch_loader.sampler is sampler
+
+
+def test_previous_state_keys_load_the_previous_and_current_frame():
+    config = _config.DataConfig(action_sequence_keys=("action",), previous_state_keys=("observation.state",))
+    assert _data_loader.lerobot_delta_timestamps(config, 3, 30.0) == {
+        "action": [0.0, 1 / 30, 2 / 30],
+        "observation.state": [-1 / 30, 0.0],
+    }
+    assert "observation.state" not in _data_loader.lerobot_delta_timestamps(
+        _config.DataConfig(action_sequence_keys=("action",)), 3, 30.0
+    )
+
+
+def test_episode_start_anchor_requests_no_extra_video_frames():
+    # The anchor is the episode's own first frame, read from the state column, so LeRobot must
+    # not be asked for an earlier frame of the key (which would also query the video around it).
+    config = _config.DataConfig(
+        action_sequence_keys=("action",), previous_state_keys=("observation.state",), state_anchor="episode_start"
+    )
+    assert _data_loader.lerobot_delta_timestamps(config, 3, 30.0) == {"action": [0.0, 1 / 30, 2 / 30]}
+
+
+def test_previous_state_keys_reject_a_key_that_is_also_an_action_sequence():
+    config = _config.DataConfig(action_sequence_keys=("action",), previous_state_keys=("action",))
+    with pytest.raises(ValueError, match="both an action sequence key and a previous-state key"):
+        _data_loader.lerobot_delta_timestamps(config, 3, 30.0)
+
+
+def test_unknown_state_anchor_is_rejected():
+    config = _config.DataConfig(previous_state_keys=("observation.state",), state_anchor="first_frame")
+    with pytest.raises(ValueError, match="state_anchor must be"):
+        _data_loader.lerobot_delta_timestamps(config, 3, 30.0)
+
+
+def _counting_transform(reads: list[list[str]]):
+    """LeRobot's own row transform, recording which columns each row read went through.
+
+    A plain function, so the views ``with_format`` copies of the dataset keep calling this one.
+    """
+
+    def transform(items):
+        reads.append(sorted(items))
+        return hf_transform_to_torch(items)
+
+    return transform
+
+
+class _AnchorDataset:
+    """Stands in for a LeRobot dataset: a real ``datasets.Dataset`` carrying LeRobot's row transform.
+
+    ``__getitem__`` is one full-row read, as LeRobot does per sample; an anchor that went through
+    it would read every column of the episode's first row, video included.
+    """
+
+    def __init__(self, *column_names: str, episode_index: tuple[int, ...] = (0, 0, 0, 1, 1)):
+        self.episode_index = list(episode_index)
+        self.columns: dict[str, list] = {"episode_index": self.episode_index}
+        for offset, name in enumerate(column_names):
+            self.columns[name] = [
+                [float(2 * row + dim + 100 * offset) for dim in range(2)] for row in range(len(episode_index))
+            ]
+        self.row_reads: list[int] = []
+        self.transform_reads: list[list[str]] = []
+        self.hf_dataset = datasets.Dataset.from_dict(self.columns)
+        self.hf_dataset.set_transform(_counting_transform(self.transform_reads))
+
+    def __len__(self) -> int:
+        return len(self.episode_index)
+
+    def __getitem__(self, index):
+        row = int(index)
+        self.row_reads.append(row)
+        return dict(self.hf_dataset[row])
+
+
+def test_first_frame_anchor_fills_the_anchor_slot_from_the_episode_start():
+    dataset = _AnchorDataset("observation.state")
+    anchored = _data_loader.FirstFrameAnchor(dataset)
+    states = dataset.columns["observation.state"]
+
+    assert len(anchored) == 5
+    # Every row of an episode is anchored on that episode's own first row, never on the
+    # previous episode's last row.
+    for row, first_row in ((0, 0), (2, 0), (3, 3), (4, 3)):
+        sample = anchored[row]
+        assert sample["observation.state"][0].tolist() == states[first_row]
+        assert sample["observation.state"][1].tolist() == states[row]
+
+
+def test_first_frame_anchor_reads_the_anchor_from_the_state_column_only():
+    dataset = _AnchorDataset("observation.state")
+    anchored = _data_loader.FirstFrameAnchor(dataset)
+
+    for row in range(len(dataset)):
+        anchored[row]
+
+    # One full-row read per sample, and none for an anchor: asking the dataset for the episode's
+    # first row would decode that row's video a second time.
+    assert dataset.row_reads == [0, 1, 2, 3, 4]
+    # The anchors and the episode_index read never reach LeRobot's row transform, which fetches
+    # every column of the row.
+    assert dataset.transform_reads == [["episode_index", "observation.state"]] * 5
+
+
+def test_first_frame_anchor_finds_the_table_on_a_separate_reader():
+    dataset = _AnchorDataset("observation.state")
+    wrapped = SimpleNamespace(reader=SimpleNamespace(hf_dataset=dataset.hf_dataset))
+    assert _data_loader._parquet_columns(wrapped) is dataset.hf_dataset
+
+
+def test_first_frame_anchor_anchors_every_previous_state_key():
+    dataset = _AnchorDataset("observation.state", "observation.extra")
+    anchored = _data_loader.FirstFrameAnchor(dataset, state_keys=("observation.state", "observation.extra"))
+
+    sample = anchored[4]
+    for key in ("observation.state", "observation.extra"):
+        column = dataset.columns[key]
+        assert sample[key][0].tolist() == column[3]
+        assert sample[key][1].tolist() == column[4]
+
+
+def test_first_frame_anchor_rejects_episodes_that_are_not_stored_in_order():
+    dataset = _AnchorDataset("observation.state", episode_index=(0, 1, 0, 1))
+    with pytest.raises(ValueError, match="contiguously and in order"):
+        _data_loader.FirstFrameAnchor(dataset)
+
+
+def test_first_frame_anchor_needs_the_episode_index_column():
+    dataset = _AnchorDataset("observation.state")
+    dataset.hf_dataset = dataset.hf_dataset.remove_columns("episode_index")
+    with pytest.raises(ValueError, match="episode_index column"):
+        _data_loader.FirstFrameAnchor(dataset)
+
+
+def test_previous_state_keys_must_be_declared_non_video_columns():
+    metadata = SimpleNamespace(
+        repo_id="example/anchored",
+        features={"observation.state": {"dtype": "float32", "shape": (2,)}},
+        video_keys=["observation.images.head"],
+    )
+
+    with pytest.raises(ValueError, match="video streams"):
+        _data_loader._validate_previous_state_keys(
+            metadata, _config.DataConfig(previous_state_keys=("observation.images.head",))
+        )
+    with pytest.raises(ValueError, match="not declared"):
+        _data_loader._validate_previous_state_keys(
+            metadata, _config.DataConfig(previous_state_keys=("observation.missing",))
+        )
+    _data_loader._validate_previous_state_keys(metadata, _config.DataConfig())
+    _data_loader._validate_previous_state_keys(metadata, _config.DataConfig(previous_state_keys=("observation.state",)))
+
+
+def test_create_torch_dataset_anchors_only_the_episode_start_state(tmp_path, monkeypatch):
+    repo_id = "example/anchored"
+    metadata = SimpleNamespace(
+        repo_id=repo_id,
+        root=tmp_path,
+        features={"observation.state": {"dtype": "float32", "shape": (2,)}},
+        video_keys=[],
+        fps=30.0,
+    )
+    built = SimpleNamespace(hf_dataset=datasets.Dataset.from_dict({"episode_index": [0, 0, 0, 1, 1]}))
+    monkeypatch.setattr(lerobot_dataset, "LeRobotDatasetMetadata", unittest.mock.Mock(return_value=metadata))
+    constructor = unittest.mock.Mock(return_value=built)
+    monkeypatch.setattr(_data_loader, "SelectiveVideoLeRobotDataset", constructor)
+
+    def build(state_anchor: str):
+        data_config = _config.DataConfig(
+            repo_id=repo_id,
+            dataset_root=str(tmp_path),
+            action_sequence_keys=("action",),
+            previous_state_keys=("observation.state",),
+            state_anchor=state_anchor,
+        )
+        return _data_loader.create_torch_dataset(data_config, 3, pi0_config.Pi0Config())
+
+    anchored = build("episode_start")
+    assert isinstance(anchored, _data_loader.FirstFrameAnchor)
+    assert anchored._dataset is built
+    assert constructor.call_args.kwargs["delta_timestamps"] == {"action": [0.0, 1 / 30, 2 / 30]}
+
+    assert build("previous_frame") is built
+    assert constructor.call_args.kwargs["delta_timestamps"] == {
+        "action": [0.0, 1 / 30, 2 / 30],
+        "observation.state": [-1 / 30, 0.0],
+    }

@@ -22,41 +22,128 @@ this example. Note this is **not** the order `examples/bi_flexiv_rizon4_rt` uses
 Each 9D TCP pose is `[x, y, z, r1..r6]`, where r1-r3 / r4-r6 are the first two
 columns of the rotation matrix.
 
-## Coordinate frames
+## Choosing a data type
 
-Checkpoints are trained on **re-based** data. `rebase_umi_dataset.py` composes
-each handheld episode onto the arms' start TCPs, the offline equivalent of
-teleoperating the arms with the hands. Its output state and actions are Flexiv
-base-frame poses in the Flexiv TCP convention, so **the client converts nothing**:
-the 20D state the driver reports goes to the server as is, and the actions come
-back executable.
+| Training YAML `data.type` | Dataset | Client state |
+| --- | --- | --- |
+| `LeRobotXtacUmiRebasedDataConfig` | 20D Flexiv poses from offline rebasing, optionally mixed with robot data | Current frame |
+| `LeRobotXtacUmiFrameRelativeDataConfig` | 20D hands or 29D G1 recordings in their original frame | Anchor and current frame |
+
+The old YAML type `LeRobotXtacUmiDataConfig` loads as rebased. For an older
+frame-relative YAML, select the frame-relative type, remove the three action
+mode switches and set the original `state_anchor` explicitly. Generate separate
+normalization statistics for each training configuration.
+
+Both policies exchange absolute Flexiv TCP poses with the client. Offline
+rebasing expresses each recording in the target robot's TCP convention.
+For frame-relative checkpoints, **verify that the robot TCP axes match the
+recording gripper axes**. The server composes each predicted motion onto the
+current TCP without a change of basis. The client cannot verify this alignment.
+
+## What the client asks the server
+
+The client reads the server's hello metadata and settles everything it can before
+the robot is connected. Each key is optional — a server that does not advertise it
+still runs, on the client's own flags, with a warning saying what could not be
+verified.
+
+| Metadata key | Expected | What the client does with it |
+| --- | --- | --- |
+| `action_space` | `xtac_umi` | Refuses anything else: this entry point builds the per-side-grouped 20D layout, and a different layout would drive the arms with gripper openings. |
+| `xtac_umi_policy` | `rebased` / `frame_relative` | Decides whether the state is one 20D frame or two (`[2, 20]`). An unknown value is refused rather than guessed. |
+| `state_anchor` | `previous_frame` / `episode_start` | Which frame the model's state is relative to. Only meaningful for `frame_relative`; ignored (with a warning) for `rebased`. |
+| `use_head_pose` | `false` | Refuses `true`: that checkpoint consumes the 29D state (both hands plus a 9D headset pose) and the robot has no headset pose to report. |
+| `xtac_umi_use_head_camera` | bool | Must equal the client's `use_head_camera`. |
+| `action_horizon` | int | The length of the chunk the model emits. The client takes that many steps per chunk unless a flag pins fewer, and refuses to take more. |
+
+`--args.frame-relative-poses` and `--args.state-anchor` are **assertions**, not
+settings: left unset (the default) the client sends whatever the server asked for;
+set explicitly — on the command line or in a run file — they must agree with the
+metadata, and a disagreement stops the run while only the websocket is connected.
 
 ```bash
-python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \
-    --src-repo-id Xense/<recording> --dst-repo-id Xense/<recording>-fwd04 \
-    --left-home  x y z qw qx qy qz \
+# pin the frame mode from the CLI (an explicit value, not a bare flag)
+--args.frame-relative-poses True --args.state-anchor episode_start
+```
+
+## Frame-relative checkpoints
+
+A frame-relative checkpoint never sees an absolute pose: the model's state is the
+motion since an anchor frame, and each action is the motion since the one before
+it. The client therefore sends the state as **two frames**, `[anchor, current]`,
+both absolute robot poses. The server computes the relative pose for the model and
+chains the predicted motions onto the current frame. The two frames never reach
+the model.
+
+The anchor follows `state_anchor`:
+
+- `previous_frame` — the previous observation, so the state is that step's motion.
+  The first observation of an episode pairs the state with itself, as training does.
+- `episode_start` — the first observation after `reset()`, held for the whole
+  episode, so the state says how far the arms have moved since the episode began.
+  A reset always starts a new anchor.
+
+The pair is assembled in `env.py` on **every observation**, because brokers only
+call the policy every few steps (and RTC from a background thread) — the policy
+side never sees consecutive frames. It is also why `runtime_hz` must stay at the
+recording rate: with `previous_frame` the anchor is one observation interval old,
+and `action_hz` (below) changes playback speed, not the spacing of the pair.
+
+`runs/frame-relative.yaml` is the client preset for such a checkpoint. It pins
+`frame_relative_poses: true`, `state_anchor: episode_start` and
+`action_horizon: 20`; all three are checked against the server before the arms
+are touched. The matching training config predicts 20 actions per chunk.
+
+```bash
+python scripts/serve_policy.py --port=8000 policy:checkpoint \\
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_frame_relative_h100 \\
+    --policy.dir=<checkpoint_dir>
+
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
+    --args.run frame-relative --args.host <policy-server-ip>
+```
+
+In the dry run, check two things first: the first action's left TCP xyz should be
+within a few millimetres of the robot's current TCP, and dims 9 and 19 should look
+like gripper openings (0-1). Either being far off means the state/action order is
+not what the checkpoint expects.
+
+## Re-based checkpoints
+
+`rebase_umi_dataset.py` composes each handheld episode onto the arms' start TCPs,
+the offline equivalent of teleoperating the arms with the hands. Its output state
+and actions are Flexiv base-frame poses in the Flexiv TCP convention, so the
+client converts nothing.
+
+```bash
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \\
+    --src-repo-id Xense/<recording> --dst-repo-id Xense/<recording>-fwd04 \\
+    --left-home  x y z qw qx qy qz \\
     --right-home x y z qw qx qy qz
 ```
 
 The homes are the Flexiv `tcp_pose` of each arm at the recipe's start joints. Keep
 `go_to_start` on so an episode begins where the training data does.
 
-A raw recording cannot be trained directly: its poses are relative to the headset
-at record start, not to the robot. `LeRobotXtacUmiDataConfig` accepts only the 20D
-re-based layout and rejects raw 29D and 41D recordings. Re-base them first to drop
-the head pose and TCP velocities and convert the hand poses into the robot frame.
+A raw recording cannot be trained as re-based data: its poses are relative to the
+headset at record start, not to the robot. `LeRobotXtacUmiRebasedDataConfig` accepts
+only the 20D re-based layout and rejects raw 29D and 41D recordings. Re-base them
+first to drop the head pose and TCP velocities and convert the hand poses into the
+robot frame — or keep the recording in its own frame and train on motion with
+`LeRobotXtacUmiFrameRelativeDataConfig`.
 
 ## Start the policy server
 
 ```bash
-python scripts/serve_policy.py --port=8000 policy:checkpoint \
-    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100 \
+python scripts/serve_policy.py --port=8000 policy:checkpoint \\
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100 \\
     --policy.dir=/path/to/checkpoint
 ```
 
-The checkpoint must have been trained on re-based data with the 20D
-per-side-grouped state/action layout. Both wrist cameras feed their respective
-model slots. With head input off, `base_0_rgb` is black and masked out.
+This command uses a rebased checkpoint. For either type, the server checks
+`assets/xtac_umi_policy.json` against the selected YAML before loading weights.
+For legacy checkpoints without this file, the server warns and relies on the
+selected configuration. With head input off, `base_0_rgb` is black and masked out.
 
 Match `data.use_head_camera` in the training YAML, the configuration selected by
 `--policy.config` at serve time, and the client setting. Use the original training
@@ -73,12 +160,12 @@ Activate the `lerobot-xense` conda environment, then:
 python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run dry-run --args.host 192.168.142.220
 
 # ...or spell it out
-python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
-    --args.robot-recipe forward-04 \
-    --args.host 192.168.142.220 \
-    --args.port 8000 \
-    --args.runtime-hz 30 \
-    --args.rtc-enabled \
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
+    --args.robot-recipe forward-04 \\
+    --args.host 192.168.142.220 \\
+    --args.port 8000 \\
+    --args.runtime-hz 30 \\
+    --args.rtc-enabled \\
     --args.dry-run
 ```
 
@@ -99,6 +186,24 @@ Dry-run suppresses policy actions, but the robot still connects and the episode
 reset can move it to the configured start pose. Add `--args.no-go-to-start` when
 the connection itself must not perform that move.
 
+### Pace-decoupled runtime
+
+`--args.action-hz` switches the action thread on (`0`, the default, keeps the
+synchronous runtime). Observations keep running at `runtime_hz`, bound by the
+cameras; actions are popped from the broker at `action_hz` through a
+`PacedBroker` queue of `--args.paced-queue-size` steps. RTC's `frequency_hz`
+follows the rate the broker is really popped at, so its delay estimate stays in
+steps of the real consumption rate.
+
+`action_hz` above 30 plays the **same chunks faster** rather than finer: N steps
+take N/`action_hz` seconds, so 60 Hz runs the 30 Hz demonstrations at twice their
+speed. For chained frame-relative actions a shorter, faster chunk also drifts
+less, because every step multiplies onto the previous one.
+
+```bash
+--args.action-hz 45    # 1.5x the recorded speed
+```
+
 ## Train and serve the UMI-only head-camera example
 
 With the source recording in the local LeRobot cache, run the rebase command in the
@@ -106,7 +211,7 @@ With the source recording in the local LeRobot cache, run the rebase command in 
 Training uses both wrists and `observation.images.head_left` from the UMI recording.
 
 ```bash
-python scripts/compute_norm_stats.py \
+python scripts/compute_norm_stats.py \\
     --config-name pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --skip-hub-sync
 python scripts/train.py pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --exp-name=umi-head
 ```
@@ -114,8 +219,8 @@ python scripts/train.py pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --
 Serve the trained checkpoint with the same YAML.
 
 ```bash
-python scripts/serve_policy.py --port=8000 policy:checkpoint \
-    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 \
+python scripts/serve_policy.py --port=8000 policy:checkpoint \\
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 \\
     --policy.dir=checkpoints/pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100/umi-head/59999
 ```
 
@@ -123,6 +228,12 @@ In the `lerobot-xense` environment, start the [client preset](runs/fwd04-rebased
 It uses the forward-04 RealSense as the head input and defaults to dry-run.
 
 ```bash
-python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
     --args.run fwd04-rebased-head --args.host 192.168.142.220
 ```
+
+## Open-loop replay
+
+`replay.py` replays one handheld episode on the same bench with no policy server
+(see [runs/replay.yaml](runs/replay.yaml)); it is independent of the frame modes and
+the server metadata above.

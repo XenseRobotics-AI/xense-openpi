@@ -1,10 +1,7 @@
 """Websocket-boundary adapter between Flexiv execution and the XTac-UMI policy server.
 
-No numbers are converted here. Dim order is already the policy's on both sides
-(``real_env.py`` assembles it per-side-grouped), and checkpoints are trained on
-re-based data (``rebase_umi_dataset.py``), whose state and actions are Flexiv
-base-frame poses in the Flexiv TCP convention. The adapter only shapes the request
-and trims the response.
+The adapter preserves the absolute TCP poses in each observation and RTC prefix.
+The server applies the checkpoint's state and action transforms.
 """
 
 from collections.abc import Mapping
@@ -19,7 +16,7 @@ _WRIST_CAMERAS = ("left_wrist", "right_wrist")
 class XtacUmiPolicyAdapter(_base_policy.BasePolicy):
     """Send the policy server only what an XTac-UMI checkpoint consumes.
 
-    Requests carry the 20D state, both wrist cameras, the head camera when enabled,
+    Requests carry one or two 20D frames, both wrist cameras, an optional head view,
     and the prompt. Responses are trimmed to the action chunk and timing metadata.
     RTC's ``prev_chunk_left_over`` passes through unchanged, like the state it is
     re-based against on the server.

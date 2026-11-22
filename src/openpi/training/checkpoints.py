@@ -5,7 +5,7 @@ import concurrent.futures as futures
 import dataclasses
 import json
 import logging
-from typing import Protocol
+from typing import Any, Protocol
 
 from etils import epath
 import jax
@@ -17,12 +17,53 @@ import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.training.utils as training_utils
+import openpi.transforms as _transforms
+
+# Action space advertised by every XTac-UMI policy; clients refuse to run a checkpoint without it.
+XTAC_UMI_ACTION_SPACE = "xtac_umi"
+# Checkpoint asset holding the effective XTac-UMI policy settings recorded during training.
+XTAC_UMI_POLICY_ASSET = "xtac_umi_policy.json"
 
 
 def _xtac_umi_head_camera_json(data_config: _config.DataConfig) -> str | None:
     if data_config.xtac_umi_head_camera is None:
         return None
     return json.dumps(dataclasses.asdict(data_config.xtac_umi_head_camera))
+
+
+def xtac_umi_policy_description(data_config: _config.DataConfig) -> dict[str, Any] | None:
+    """Effective XTac-UMI policy settings of a created data config.
+
+    This is the single description shared by the checkpoint asset written during training
+    and the metadata served with the policy, so the two sides cannot drift apart. Returns
+    None for data configs outside XTac-UMI.
+    """
+    policy = data_config.xtac_umi_policy
+    if policy is None:
+        return None
+
+    head_camera = data_config.xtac_umi_head_camera
+    description: dict[str, Any] = {
+        "action_space": XTAC_UMI_ACTION_SPACE,
+        "xtac_umi_policy": policy,
+        "action_horizon": data_config.xtac_umi_action_horizon,
+        "use_head_pose": data_config.xtac_umi_use_head_pose,
+        "xtac_umi_use_head_camera": head_camera.use_head_camera if head_camera is not None else False,
+    }
+    if policy == "frame_relative":
+        # Only frame-relative policies anchor their state. A rebased config keeps the DataConfig
+        # default anchor, which means nothing to a single-frame policy: recording it would make
+        # clients warn about an anchor they never send (examples/xtac_umi_bi_flexiv_rizon4_rt/main.py).
+        description["state_anchor"] = data_config.state_anchor
+    else:
+        # Rebased policies delta-encode the TCP dims against the current state, unless the factory
+        # was told not to; a client that integrates the chunk back has to be served the encoding the
+        # checkpoint was trained with. Frame-relative never uses DeltaActions (it chains poses
+        # instead), so the key is rebased-only.
+        description["use_delta_actions"] = any(
+            isinstance(transform, _transforms.DeltaActions) for transform in data_config.data_transforms.inputs
+        )
+    return description
 
 
 def initialize_checkpoint_dir(
@@ -86,6 +127,10 @@ def save_state(
         head_camera_json = _xtac_umi_head_camera_json(data_config)
         if head_camera_json is not None:
             (directory / "xtac_umi_head_camera.json").write_text(head_camera_json + "\n", encoding="utf-8")
+
+        description = xtac_umi_policy_description(data_config)
+        if description is not None:
+            (directory / XTAC_UMI_POLICY_ASSET).write_text(json.dumps(description) + "\n", encoding="utf-8")
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():

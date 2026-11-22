@@ -79,7 +79,8 @@ def _populate_data_configs() -> None:
             "LeRobotBiRebotB601DataConfig": _config.LeRobotBiRebotB601DataConfig,
             "LeRobotDobotNova5DataConfig": _config.LeRobotDobotNova5DataConfig,
             "LeRobotRebotB601DataConfig": _config.LeRobotRebotB601DataConfig,
-            "LeRobotXtacUmiDataConfig": _config.LeRobotXtacUmiDataConfig,
+            "LeRobotXtacUmiRebasedDataConfig": _config.LeRobotXtacUmiRebasedDataConfig,
+            "LeRobotXtacUmiFrameRelativeDataConfig": _config.LeRobotXtacUmiFrameRelativeDataConfig,
             # SimpleDataConfig deliberately omitted: it carries lambdas (data_transforms)
             # that cannot be serialized to YAML.
         }
@@ -88,6 +89,9 @@ def _populate_data_configs() -> None:
 
 def resolve(category: dict[str, type], type_name: str) -> type:
     """Look up a class by its registered string name, with a helpful error otherwise."""
+    # Read legacy main YAMLs while serializing only the canonical data type.
+    if category is DATA_CONFIGS and type_name == "LeRobotXtacUmiDataConfig":
+        type_name = "LeRobotXtacUmiRebasedDataConfig"
     if type_name not in category:
         available = sorted(category.keys())
         raise KeyError(f"Unknown type '{type_name}'. Known: {available}")

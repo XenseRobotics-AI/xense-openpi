@@ -38,6 +38,7 @@ except ImportError:
     _LEROBOT_HOME = None
 
 import openpi.models.model as _model
+import openpi.policies.xtac_umi_frame_relative_policy as xtac_umi_frame_relative_policy
 import openpi.policies.xtac_umi_policy as xtac_umi_policy
 import openpi.shared.normalize as normalize
 import openpi.training.config as _config
@@ -51,6 +52,8 @@ logger = logging.getLogger(__name__)
 # silently truncates them to the model-facing dims.
 _STATE_ACTION_TRANSFORM_TYPES = (
     xtac_umi_policy.XtacUmiStateActions,
+    xtac_umi_frame_relative_policy.XtacUmiStateActions,
+    xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses,
     transforms.DeltaActions,
     transforms.SubsampleActions,
 )
@@ -234,6 +237,20 @@ def create_parquet_dataloader(
             f"(state={state_col!r}, actions={action_col!r}). "
             "Use --use-torch-loader if your repack is non-standard."
         )
+    # As the training loader does (data_loader.lerobot_delta_timestamps): [t - 1, t], with
+    # t - 1 clamped to the episode's first frame, or the episode's own first frame for
+    # state_anchor="episode_start".
+    if data_config.state_anchor not in ("previous_frame", "episode_start"):
+        # Training refuses the anchor (data_loader.lerobot_delta_timestamps); quietly reading a
+        # different one here would compute stats for data the model never sees.
+        raise ValueError(f"state_anchor must be 'previous_frame' or 'episode_start'; got {data_config.state_anchor!r}.")
+    previous_state = state_col in data_config.previous_state_keys
+    from_episode_start = previous_state and data_config.state_anchor == "episode_start"
+    if extra := sorted(set(data_config.previous_state_keys) - {state_col}):
+        raise ValueError(
+            f"The parquet path supplies a previous frame for the state column only; "
+            f"previous_state_keys has {extra}. Use --use-torch-loader."
+        )
     logger.info("Parquet columns: state=%r, action=%r", state_col, action_col)
 
     root = ensure_lerobot_meta_and_parquet(
@@ -276,6 +293,13 @@ def create_parquet_dataloader(
 
             ep_len = ep_e - ep_s
             ep_states = states_all[ep_s:ep_e]
+            if previous_state:
+                # episode_start: the anchor is this episode's own first frame; previous_frame:
+                # the frame before, clamped at the episode start.
+                prev_idx = (
+                    np.zeros(ep_len, dtype=np.int64) if from_episode_start else np.maximum(np.arange(ep_len) - 1, 0)
+                )
+                ep_states = np.stack((ep_states[prev_idx], ep_states), axis=1)
             ep_actions_flat = actions_all[ep_s:ep_e]
 
             row_idx = np.arange(ep_len)[:, None] + np.arange(action_horizon)[None, :]

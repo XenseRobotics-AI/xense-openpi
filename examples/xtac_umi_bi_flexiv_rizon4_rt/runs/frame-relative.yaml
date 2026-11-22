@@ -1,0 +1,31 @@
+# Checkpoint served with xtac_umi_policy: frame_relative (e.g.
+# pi05_base_xtac_umi_g1_pick_place_frame_relative_h100), on forward-04. Starts as a
+# dry run; add --args.no-dry-run once the printed actions look right.
+#   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run frame-relative --args.host <server>
+#
+# The client sends the anchor and the current state ([2, 20]); the server turns them
+# into motion since the episode started and chains predictions onto the current
+# TCPs. The robot TCP frames are already axis-aligned with the XTac-UMI gripper
+# frame, so no change of basis runs on top — this example has no such conversion.
+#
+# frame_relative_poses and state_anchor below pin what this run file was written for.
+# They are checked against the server's xtac_umi_policy / state_anchor metadata
+# before the robot is connected: a server advertising anything else stops the run.
+# Drop both lines to let the server decide.
+#
+# The matching training config predicts 20 steps per chunk.
+
+robot_recipe: forward-04
+dry_run: true
+frame_relative_poses: true
+state_anchor: episode_start
+go_to_start: true
+
+host: localhost
+port: 8000
+
+runtime_hz: 30.0
+num_episodes: 1
+log_level: INFO
+
+action_horizon: 20

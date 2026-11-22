@@ -1,0 +1,240 @@
+"""Guards for the two XTac-UMI data config factories.
+
+Which factory a config names decides how an XTac-UMI checkpoint encodes actions, and
+nothing downstream re-derives that: a checkpoint served with the wrong one drives the
+robot with the wrong numbers. These tests pin both pipelines, the head-view wiring they
+share, and the read-only alias that keeps older YAMLs loading.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+import openpi.policies.xtac_umi_frame_relative_policy as xtac_umi_frame_relative_policy
+import openpi.policies.xtac_umi_policy as xtac_umi_policy
+import openpi.training.config as _config
+import openpi.training.registry as _registry
+import openpi.training.yaml_loader as _yaml_loader
+import openpi.transforms as _transforms
+
+_REBASED_EXAMPLES = (
+    "pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100",
+    "pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100",
+    "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_1120_h100",
+    "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_head_1120_h100",
+)
+_FRAME_RELATIVE_EXAMPLE = "pi05_base_xtac_umi_g1_pick_place_frame_relative_h100"
+
+_FACTORIES = (
+    _config.LeRobotXtacUmiRebasedDataConfig,
+    _config.LeRobotXtacUmiFrameRelativeDataConfig,
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_model_transforms(monkeypatch):
+    """Model transforms are shared and unchanged; keep these tests offline and fast."""
+    monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
+
+
+@pytest.fixture
+def model_config():
+    return _config.pi0_config.Pi0Config(pi05=True, action_horizon=20)
+
+
+def test_rebased_keeps_the_absolute_state_pipeline(tmp_path, model_config):
+    """The re-based factory is the 20D absolute-state pipeline, unchanged."""
+    factory = _config.LeRobotXtacUmiRebasedDataConfig(repo_id="Xense/demo")
+    data_config = factory.create(tmp_path, model_config)
+
+    assert [type(t) for t in data_config.data_transforms.inputs] == [
+        xtac_umi_policy.XtacUmiStateActions,
+        xtac_umi_policy.XtacUmiInputs,
+        _transforms.DeltaActions,
+    ]
+    # push() puts the inverse first: deltas are made absolute before the output trim.
+    assert [type(t) for t in data_config.data_transforms.outputs] == [
+        _transforms.AbsoluteActions,
+        xtac_umi_policy.XtacUmiOutputs,
+    ]
+    assert data_config.previous_state_keys == ()
+    assert data_config.xtac_umi_policy == "rebased"
+    assert data_config.xtac_umi_use_head_pose is False
+    assert data_config.xtac_umi_action_horizon == model_config.action_horizon
+
+
+def test_rebased_without_delta_actions(tmp_path, model_config):
+    factory = _config.LeRobotXtacUmiRebasedDataConfig(repo_id="Xense/demo", use_delta_cartesian_actions=False)
+    data_config = factory.create(tmp_path, model_config)
+
+    assert not any(isinstance(t, _transforms.DeltaActions) for t in data_config.data_transforms.inputs)
+    assert not any(isinstance(t, _transforms.AbsoluteActions) for t in data_config.data_transforms.outputs)
+    assert data_config.xtac_umi_policy == "rebased"
+
+
+def test_frame_relative_wires_the_anchor_pair(tmp_path, model_config):
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo")
+    data_config = factory.create(tmp_path, model_config)
+
+    assert [type(t) for t in data_config.data_transforms.inputs] == [
+        xtac_umi_frame_relative_policy.XtacUmiStateActions,
+        xtac_umi_policy.XtacUmiInputs,
+        xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses,
+    ]
+    # The chain back to absolute poses runs before the trim to the policy's action dim.
+    assert [type(t) for t in data_config.data_transforms.outputs] == [
+        xtac_umi_frame_relative_policy.XtacUmiFrameAbsolutePoses,
+        xtac_umi_policy.XtacUmiOutputs,
+    ]
+    # The anchor frame comes from the state parquet column, never from video.
+    assert data_config.previous_state_keys == ("observation.state",)
+    assert data_config.state_anchor == "episode_start"
+    assert data_config.xtac_umi_policy == "frame_relative"
+    assert data_config.xtac_umi_use_head_pose is False
+    assert data_config.xtac_umi_action_horizon == model_config.action_horizon
+
+
+def test_frame_relative_anchor_defaults_to_episode_start(tmp_path, model_config):
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo")
+    assert factory.state_anchor == "episode_start"
+
+    (frame_relative,) = [
+        t
+        for t in factory.create(tmp_path, model_config).data_transforms.inputs
+        if isinstance(t, xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses)
+    ]
+    assert frame_relative.state_anchor == "episode_start"
+
+
+def test_frame_relative_passes_previous_frame_anchor_through(tmp_path, model_config):
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo", state_anchor="previous_frame")
+    data_config = factory.create(tmp_path, model_config)
+
+    (frame_relative,) = [
+        t
+        for t in data_config.data_transforms.inputs
+        if isinstance(t, xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses)
+    ]
+    assert frame_relative.state_anchor == "previous_frame"
+    assert data_config.state_anchor == "previous_frame"
+
+
+def test_frame_relative_rejects_an_unknown_anchor(tmp_path, model_config):
+    """YAML does not enforce the Literal, so an unknown anchor must fail in create()."""
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo", state_anchor="first_frame")
+    with pytest.raises(ValueError, match="state_anchor must be"):
+        factory.create(tmp_path, model_config)
+
+
+@pytest.mark.parametrize(("use_head_pose", "action_dim"), [(False, 20), (True, 29)])
+def test_frame_relative_output_dim_follows_the_head_pose(tmp_path, model_config, use_head_pose, action_dim):
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo", use_head_pose=use_head_pose)
+    data_config = factory.create(tmp_path, model_config)
+
+    (outputs,) = [t for t in data_config.data_transforms.outputs if isinstance(t, xtac_umi_policy.XtacUmiOutputs)]
+    assert outputs.action_dim == action_dim
+    assert data_config.xtac_umi_use_head_pose is use_head_pose
+
+
+@pytest.mark.parametrize("factory_cls", _FACTORIES, ids=lambda cls: cls.__name__)
+def test_head_view_wiring_is_shared(tmp_path, model_config, factory_cls):
+    factory = factory_cls(
+        repo_id="Xense/demo",
+        use_head_camera=True,
+        head_camera_key="observation.images.head_left",
+        head_valid_key="observation.head_valid",
+    )
+    data_config = factory.create(tmp_path, model_config)
+
+    (repack,) = data_config.repack_transforms.inputs
+    assert repack.structure["images"] == {
+        "left_wrist": "observation.images.left_wrist",
+        "right_wrist": "observation.images.right_wrist",
+        "head": "observation.images.head_left",
+    }
+    assert repack.structure["head_valid"] == "observation.head_valid"
+    assert data_config.required_video_keys == ("observation.images.head_left",)
+    assert data_config.required_scalar_keys == ("observation.head_valid",)
+    assert data_config.xtac_umi_head_camera == _config.XtacUmiHeadCameraConfig(
+        use_head_camera=True,
+        head_camera_key="observation.images.head_left",
+        head_valid_key="observation.head_valid",
+    )
+
+
+@pytest.mark.parametrize("factory_cls", _FACTORIES, ids=lambda cls: cls.__name__)
+def test_head_valid_requires_head_camera(tmp_path, model_config, factory_cls):
+    factory = factory_cls(repo_id="Xense/demo", head_valid_key="observation.head_valid")
+    with pytest.raises(ValueError, match="head_valid_key requires use_head_camera=True"):
+        factory.create(tmp_path, model_config)
+
+
+@pytest.mark.parametrize("factory_cls", _FACTORIES, ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("field", ["use_relative_pose_actions", "use_frame_relative_poses"])
+def test_retired_action_mode_switches_are_gone(factory_cls, field):
+    """The factory picks the action encoding; a leftover switch would re-open the mix-up."""
+    assert field not in {f.name for f in dataclasses.fields(factory_cls)}
+    with pytest.raises(TypeError):
+        factory_cls(repo_id="Xense/demo", **{field: True})
+
+
+def test_registry_exposes_new_names_and_a_read_only_alias():
+    data_configs = _registry.all_registries()["DATA_CONFIGS"]
+    assert data_configs["LeRobotXtacUmiRebasedDataConfig"] is _config.LeRobotXtacUmiRebasedDataConfig
+    assert data_configs["LeRobotXtacUmiFrameRelativeDataConfig"] is _config.LeRobotXtacUmiFrameRelativeDataConfig
+
+    # The retired name is not registered, so nothing can serialize it...
+    assert "LeRobotXtacUmiDataConfig" not in data_configs
+    # ...but a YAML that still says it keeps loading, as the re-based factory.
+    assert _registry.resolve(data_configs, "LeRobotXtacUmiDataConfig") is _config.LeRobotXtacUmiRebasedDataConfig
+    with pytest.raises(KeyError):
+        _registry.resolve(_registry.MODELS, "LeRobotXtacUmiDataConfig")
+
+    known = _registry.all_known_classes()
+    assert known[_config.LeRobotXtacUmiRebasedDataConfig] == "LeRobotXtacUmiRebasedDataConfig"
+    assert known[_config.LeRobotXtacUmiFrameRelativeDataConfig] == "LeRobotXtacUmiFrameRelativeDataConfig"
+    assert _registry.class_to_type_name(_config.LeRobotXtacUmiRebasedDataConfig) == "LeRobotXtacUmiRebasedDataConfig"
+
+
+def test_retired_name_loads_and_dumps_as_the_new_name():
+    config = _yaml_loader.loads(
+        """
+data:
+  type: LeRobotXtacUmiDataConfig
+  repo_id: Xense/demo
+""",
+        name="legacy_xtac_umi",
+    )
+    assert isinstance(config.data, _config.LeRobotXtacUmiRebasedDataConfig)
+
+    dumped = _yaml_loader.dump(config)
+    assert "type: LeRobotXtacUmiRebasedDataConfig" in dumped
+    assert _yaml_loader.loads(dumped, name="legacy_xtac_umi") == config
+
+
+def test_retired_switch_in_yaml_is_rejected():
+    with pytest.raises(TypeError):
+        _yaml_loader.loads(
+            """
+data:
+  type: LeRobotXtacUmiFrameRelativeDataConfig
+  repo_id: Xense/demo
+  use_relative_pose_actions: true
+""",
+            name="retired_switch",
+        )
+
+
+@pytest.mark.parametrize("name", _REBASED_EXAMPLES)
+def test_rebased_examples_name_the_rebased_factory(name):
+    config = _config.get_config(name)
+    assert isinstance(config.data, _config.LeRobotXtacUmiRebasedDataConfig)
+
+
+def test_frame_relative_example_names_the_frame_relative_factory():
+    config = _config.get_config(_FRAME_RELATIVE_EXAMPLE)
+    assert isinstance(config.data, _config.LeRobotXtacUmiFrameRelativeDataConfig)
+    assert config.data.state_anchor == "episode_start"
+    assert config.data.use_head_pose is False
