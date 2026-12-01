@@ -8,8 +8,10 @@ recordings re-based onto a robot's start TCPs
 (``examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py``): state and
 actions are then robot base-frame poses, and the policy sees the absolute TCP state.
 
-State/action layout (20D) follows the recording rig's feature order verbatim
-(``BiTaccapGripper.observation_features``, which emits per side in turn)::
+The model state/action layout (20D) follows the recording rig's feature order verbatim
+(``BiTaccapGripper.observation_features``, which emits per side in turn). New collector
+recordings append 9D head pose and 12D TCP velocity fields; the transforms select only
+these first 20 dims::
 
     [ left_tcp.x, left_tcp.y, left_tcp.z, left_tcp.r1..r6,      # dims 0-8
       left_gripper.pos,                                         # dim  9
@@ -41,15 +43,16 @@ RIGHT_TCP = slice(10, 19)
 RIGHT_GRIPPER = slice(19, 20)
 
 STATE_DIM = 20
+RECORDING_DIM = 41
 
 
 @dataclasses.dataclass(frozen=True)
 class XtacUmiStateActions(transforms.DataTransformFn):
-    """Require the 20D hand layout before delta encoding and normalization.
+    """Select the 20D hand layout before delta encoding and normalization.
 
-    Training data must be re-based onto the robot's start TCPs, which also drops the 9D
-    headset pose that raw G1 recordings append. The check is explicit so that a raw
-    recording, or any other layout, cannot silently train.
+    Model-ready 20D vectors pass through. New 41D collector vectors are truncated to
+    the same 20D layout, dropping the 9D head pose and 12D TCP velocities. This is only
+    a layout conversion: poses must still be re-based onto the robot's start TCPs.
     Works on individual samples and on batches used to compute normalization stats.
     """
 
@@ -59,15 +62,15 @@ class XtacUmiStateActions(transforms.DataTransformFn):
             if key not in data:
                 continue
             value = np.asarray(data[key])
-            if value.ndim == 0 or value.shape[-1] != STATE_DIM:
+            if value.ndim == 0 or value.shape[-1] not in (STATE_DIM, RECORDING_DIM):
                 hint = ""
                 if value.ndim and value.shape[-1] == STATE_DIM + 9:
                     hint = (
                         " This is a raw 29D xtac_umi_g1 recording; re-base it first with "
                         "examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py."
                     )
-                raise ValueError(f"XTac-UMI {key} must be {STATE_DIM}D; got {value.shape}.{hint}")
-            result[key] = value.copy()
+                raise ValueError(f"XTac-UMI {key} must be {STATE_DIM}D or {RECORDING_DIM}D; got {value.shape}.{hint}")
+            result[key] = value[..., :STATE_DIM].copy()
         return result
 
 
@@ -91,8 +94,8 @@ class XtacUmiInputs(transforms.DataTransformFn):
     - ``images``: dict[name, img], each ``[channel, height, width]``. Both wrist
       cameras are required; ``head`` is required only when ``use_head_camera``.
     - ``state``: ``[20]`` in the per-side-grouped layout described in the module
-      docstring.
-    - ``actions``: ``[action_horizon, 20]`` (training only).
+      docstring. The preceding XtacUmiStateActions transform trims 41D recordings.
+    - ``actions``: ``[action_horizon, 20]`` after the same trimming (training only).
 
     The handheld rig has no third-person camera, so by default the model's
     ``base_0_rgb`` slot gets a black image with ``image_mask=False`` — the model

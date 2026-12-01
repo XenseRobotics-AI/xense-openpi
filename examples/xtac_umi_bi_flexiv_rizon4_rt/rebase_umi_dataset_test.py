@@ -80,7 +80,7 @@ def _hand(matrix: np.ndarray, grip: float) -> list:
 
 
 def _write_source(root, episodes):
-    """Minimal LeRobot v3 tree; ``episodes`` contains 20D or 29D state arrays."""
+    """Minimal LeRobot v3 tree; ``episodes`` contains 20D, 29D or 41D state arrays."""
     rows, meta, index = [], [], 0
     for e, states in enumerate(episodes):
         for t, state in enumerate(states):
@@ -114,7 +114,7 @@ def _write_source(root, episodes):
     (root / "meta/stats.json").write_text(json.dumps({}))
 
 
-@pytest.mark.parametrize("dim", [20, 29])
+@pytest.mark.parametrize("dim", [20, 29, 41])
 def test_end_to_end_anchor_and_drop(tmp_path, dim):
     left0 = _transform(np.eye(3), [0.3, 0.15, -0.3])
     right0 = _transform(np.eye(3), [0.3, -0.15, -0.3])
@@ -131,9 +131,12 @@ def test_end_to_end_anchor_and_drop(tmp_path, dim):
                 + _hand(_transform(np.eye(3), right0[:3, 3] + offset), 0.5)
             )
         states = np.array(states)
-        if dim == 29:
+        if dim >= 29:
             head = np.tile(_pose9(np.eye(4)), (len(states), 1))
             states = np.concatenate([states, head], axis=-1)
+        if dim == 41:
+            velocities = np.tile(np.arange(12, dtype=np.float32), (len(states), 1))
+            states = np.concatenate([states, velocities], axis=-1)
         return states
 
     zero = np.zeros(3)
@@ -172,6 +175,9 @@ def test_end_to_end_anchor_and_drop(tmp_path, dim):
     assert sorted(out["episode_index"].unique()) == [0, 1, 2, 3]
     np.testing.assert_array_equal(out["index"], np.arange(len(out)))
     states = np.stack(out["observation.state"].to_numpy())
+    actions = np.stack(out["action"].to_numpy())
+    assert states.shape == (24, 20)
+    assert actions.shape == (24, 20)
     frames = out["frame_index"].to_numpy()
     # Every episode starts exactly at the homes, whatever its own start or origin was...
     np.testing.assert_allclose(states[frames == 0][:, :3], np.tile(left_home[:3], (4, 1)), atol=1e-6)
@@ -182,6 +188,9 @@ def test_end_to_end_anchor_and_drop(tmp_path, dim):
 
     info = json.loads((dst / "meta/info.json").read_text())
     assert info["features"]["observation.state"]["shape"] == [20]
+    assert info["features"]["action"]["shape"] == [20]
+    assert len(info["features"]["observation.state"]["names"]) == 20
+    assert len(info["features"]["action"]["names"]) == 20
     assert info["total_episodes"] == 4
     episodes = pd.read_parquet(dst / "meta/episodes/chunk-000/file-000.parquet")
     np.testing.assert_array_equal(episodes["dataset_from_index"], [0, 6, 12, 18])
@@ -211,7 +220,7 @@ def test_invalid_source_preserves_destination(tmp_path):
     dst.mkdir()
     sentinel = dst / "existing.txt"
     sentinel.write_text("keep existing dataset")
-    with pytest.raises(SystemExit, match="Expected 20D or 29D"):
+    with pytest.raises(SystemExit, match="Expected 20D, 29D or 41D"):
         rebase.main(
             rebase.Args(
                 src_repo_id="Xense/src",
