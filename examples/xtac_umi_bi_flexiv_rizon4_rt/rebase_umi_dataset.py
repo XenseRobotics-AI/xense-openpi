@@ -15,16 +15,18 @@ The anchor of each hand is its pose in the episode's own first frame. So every e
 starts exactly at the homes, and only its motion relative to that start is kept. The
 episodes share no frame, so nothing is anchored across episodes.
 
-``Rz`` removes the headset yaw of the episode's first frame (29D G1 recordings only).
+``Rz`` removes the headset yaw of the episode's first frame (29D and 41D G1 recordings).
 After that, "forward for the operator" maps to the arm's +x. ``--no-yaw-from-head``
 keeps the Pico axes as they are.
 
 Episodes in which a tracker relocalizes are dropped. A relocalization is a
 single-frame step larger than ``max_step_m`` / ``max_step_deg`` that does not come back.
 
+Input may be 20D (hands), 29D (hands + headset), or 41D (hands + headset + TCP velocities).
 Output: a new LeRobot v3 dataset. state/action keep the per-side-grouped 20D layout
-that ``LeRobotXtacUmiDataConfig`` reads, and the headset pose is dropped. Videos are hard-linked.
-Provenance (homes, each episode's anchors and yaw, dropped episodes) goes to ``meta/rebase.json``.
+that ``LeRobotXtacUmiDataConfig`` reads; the headset pose and TCP velocities are dropped.
+Videos are hard-linked. Provenance (homes, each episode's anchors and yaw, dropped episodes)
+goes to ``meta/rebase.json``.
 
     python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \\
         --src-repo-id Xense/xtac-umi-g1-clean-plates-with-a-sponge \\
@@ -56,6 +58,9 @@ LEFT_TCP = slice(0, 9)
 RIGHT_TCP = slice(10, 19)
 HEAD_POSE = slice(20, 29)
 HAND_DIM = 20
+HEAD_DIM = 9
+VELOCITY_DIM = 12
+SOURCE_DIMS = (HAND_DIM, HAND_DIM + HEAD_DIM, HAND_DIM + HEAD_DIM + VELOCITY_DIM)
 
 
 @dataclasses.dataclass
@@ -67,7 +72,7 @@ class Args:
     right_home: tuple[float, float, float, float, float, float, float] | None = None
     # Dataset root containing org/name dirs; defaults to $HF_LEROBOT_HOME (~/.cache/huggingface/lerobot).
     lerobot_home: pathlib.Path | None = None
-    # Undo the headset yaw of each episode's first frame (needs the 29D headset pose).
+    # Undo the headset yaw of each episode's first frame (needs the head pose in 29D or 41D input).
     yaw_from_head: bool = True
     # A single-frame step above either threshold (either hand) marks a relocalization.
     max_step_m: float = 0.1
@@ -175,9 +180,11 @@ def main(args: Args) -> None:
     data = data.sort_values(["episode_index", "frame_index"]).reset_index(drop=True)
     states = np.stack(data["observation.state"].to_numpy()).astype(np.float64)
     actions = np.stack(data["action"].to_numpy()).astype(np.float64)
-    if states.shape[-1] not in (HAND_DIM, HAND_DIM + 9):
-        raise SystemExit(f"Expected 20D or 29D per-side-grouped state, got {states.shape[-1]}D")
-    has_head = states.shape[-1] == HAND_DIM + 9
+    if states.shape[-1] not in SOURCE_DIMS:
+        raise SystemExit(f"Expected 20D, 29D or 41D per-side-grouped state, got {states.shape[-1]}D")
+    if actions.shape[-1] != states.shape[-1]:
+        raise SystemExit(f"State/action dims differ: {states.shape[-1]}D vs {actions.shape[-1]}D")
+    has_head = states.shape[-1] >= HAND_DIM + HEAD_DIM
     episode_ids = np.unique(data["episode_index"].to_numpy())
     rows = {e: np.flatnonzero(data["episode_index"].to_numpy() == e) for e in episode_ids}
 
@@ -228,7 +235,7 @@ def main(args: Args) -> None:
     episodes = pd.concat([pd.read_parquet(p) for p in sorted((src / "meta/episodes").rglob("*.parquet"))])
     episodes = episodes[episodes["episode_index"].isin(kept)].sort_values("episode_index").copy()
     episodes["episode_index"] = episodes["episode_index"].map(renumber)
-    # Source pose statistics describe a different frame (and possibly 29D).
+    # Source pose statistics describe a different frame (and possibly 29D or 41D).
     # Rebuild all pose-stat columns from the actual 20D output, including quantiles.
     for key in ("observation.state", "action"):
         episodes = episodes.drop(columns=[col for col in episodes if col.startswith(f"stats/{key}/")])

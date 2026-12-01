@@ -17,9 +17,9 @@ conventions cancel and the targets are already in the Flexiv TCP convention.
 
 ``Rz`` is the only unknown between the gravity-aligned Pico world and the arm
 World frames (both z up; the two arm frames are assumed parallel). It is estimated
-from the hands alone — the 9D headset pose of a 29D recording is ignored: the
-operator starts an episode holding the grippers roughly the way the arms hold
-theirs, so the yaw is whatever turns each hand's fingertip heading onto its arm's.
+from the hands alone — the headset pose and TCP velocities appended by 29D and 41D
+recordings are ignored: the operator starts an episode holding the grippers roughly
+the way the arms hold theirs, so the yaw is whatever turns each hand's fingertip heading onto its arm's.
 Both hands give an estimate; their mean is used and their disagreement is the
 measure of how well that start-pose protocol was followed.
 
@@ -100,9 +100,11 @@ def load_episode(dataset_dir: pathlib.Path, episode_index: int) -> Episode:
         raise ValueError(f"Episode {episode_index} not found in {dataset_dir} ({info['total_episodes']} episodes)")
     states = np.stack(data["observation.state"].to_numpy()).astype(np.float64)
     actions = np.stack(data["action"].to_numpy()).astype(np.float64)
-    if states.shape[-1] not in (HAND_DIM, HAND_DIM + 9):
-        raise ValueError(f"Expected 20D or 29D per-side-grouped state, got {states.shape[-1]}D")
-    # 29D G1 recordings append the headset pose; the arms have no head to move.
+    if states.shape[-1] not in rebase.SOURCE_DIMS:
+        raise ValueError(f"Expected 20D, 29D or 41D per-side-grouped state, got {states.shape[-1]}D")
+    if actions.shape[-1] != states.shape[-1]:
+        raise ValueError(f"State/action dims differ: {states.shape[-1]}D vs {actions.shape[-1]}D")
+    # The arms use only the hand pose and gripper dims, not the appended head pose or velocities.
     return Episode(states=states[:, :HAND_DIM], actions=actions[:, :HAND_DIM], fps=float(info["fps"]))
 
 

@@ -5,7 +5,10 @@ at the arms' own pose, preserves the recorded motion up to the estimated yaw, an
 refuses episodes that were not started the way the arms start.
 """
 
+import json
+
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.spatial.transform import Rotation
 
@@ -56,6 +59,33 @@ def _home() -> np.ndarray:
 def _episode(states: np.ndarray) -> replay_agent.Episode:
     """action[t] = state[t+1], as the rig records."""
     return replay_agent.Episode(states=states[:-1], actions=states[1:], fps=30.0)
+
+
+def test_load_episode_trims_41d_and_validates_action_dim(tmp_path):
+    states = np.arange(3 * 41, dtype=np.float32).reshape(3, 41)
+    actions = states + 1000.0
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "data/chunk-000").mkdir(parents=True)
+    (tmp_path / "meta/info.json").write_text(json.dumps({"fps": 30, "total_episodes": 1}))
+    frame = pd.DataFrame(
+        {
+            "observation.state": list(states),
+            "action": list(actions),
+            "frame_index": np.arange(3),
+            "episode_index": np.zeros(3, dtype=np.int64),
+        }
+    )
+    frame.to_parquet(tmp_path / "data/chunk-000/file-000.parquet")
+
+    episode = replay_agent.load_episode(tmp_path, 0)
+    np.testing.assert_array_equal(episode.states, states[:, :20])
+    np.testing.assert_array_equal(episode.actions, actions[:, :20])
+    assert episode.fps == 30.0
+
+    frame["action"] = list(actions[:, :20])
+    frame.to_parquet(tmp_path / "data/chunk-000/file-000.parquet")
+    with pytest.raises(ValueError, match="State/action dims differ"):
+        replay_agent.load_episode(tmp_path, 0)
 
 
 def _moved(start: np.ndarray, offset, world_rotation: np.ndarray, steps: int) -> np.ndarray:

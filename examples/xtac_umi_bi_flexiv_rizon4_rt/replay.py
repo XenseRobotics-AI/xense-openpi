@@ -94,7 +94,7 @@ class Args:
     # recipe YAML (e.g. lerobot-xense recipes/teleop/bi_flexiv_rizon4_rt/forward-04-taccap.yaml).
     robot_recipe: str | None = None
 
-    # Episode to replay: a LeRobot v3 dataset with 20D or 29D per-side-grouped state/action.
+    # Episode to replay: a LeRobot v3 dataset with 20D, 29D or 41D per-side-grouped state/action.
     repo_id: str | None = None
     # Dataset directory; defaults to $HF_LEROBOT_HOME/<repo_id>.
     dataset_root: pathlib.Path | None = None
