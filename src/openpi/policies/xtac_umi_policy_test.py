@@ -117,7 +117,7 @@ def test_data_config_wires_the_xtac_umi_transforms():
 
     input_types = [type(t) for t in data_config.data_transforms.inputs]
     output_types = [type(t) for t in data_config.data_transforms.outputs]
-    # The 20D layout selection runs first, before delta encoding and normalization.
+    # The 20D layout check runs first, before delta encoding and normalization.
     assert input_types[0] is xtac_umi_policy.XtacUmiStateActions
     assert xtac_umi_policy.XtacUmiInputs in input_types
     assert xtac_umi_policy.XtacUmiOutputs in output_types
@@ -139,9 +139,8 @@ def test_data_config_repack_tracks_use_head_camera():
     assert set(repack_images(use_head_camera=True)) == {"head", "left_wrist", "right_wrist"}
 
 
-@pytest.mark.parametrize("source_dim", [20, xtac_umi_policy.RECORDING_DIM])
-def test_rebased_pipeline_round_trip_and_stats_match(tmp_path, monkeypatch, source_dim):
-    """Training deltas, parquet normalization and the output inverse agree for 20D and 41D input."""
+def test_rebased_pipeline_round_trip_and_stats_match(tmp_path, monkeypatch):
+    """Re-based 20D data: training deltas, parquet normalization and the output inverse agree."""
     from scripts import compute_norm_stats
 
     monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
@@ -151,7 +150,7 @@ def test_rebased_pipeline_round_trip_and_stats_match(tmp_path, monkeypatch, sour
     )
     config = factory.create(tmp_path, _config.pi0_config.Pi0Config(pi05=True))
     assert config.repack_transforms.inputs[0].structure["images"]["head"] == "observation.images.head_left"
-    state = np.arange(source_dim, dtype=np.float32)
+    state = np.arange(20, dtype=np.float32)
     actions = np.stack([state + 1, state + 2])
     sample = _example(with_head=True)
     sample.update(state=state, actions=actions)
@@ -168,30 +167,20 @@ def test_rebased_pipeline_round_trip_and_stats_match(tmp_path, monkeypatch, sour
     np.testing.assert_array_equal(stats_batch["state"][0], trained["state"])
     np.testing.assert_array_equal(stats_batch["actions"][0], trained["actions"])
     restored = _transforms.compose(config.data_transforms.outputs)(trained)
-    np.testing.assert_allclose(restored["actions"], actions[:, : xtac_umi_policy.STATE_DIM])
+    np.testing.assert_allclose(restored["actions"], actions)
     # Delta transforms must not mutate the caller's recording.
     np.testing.assert_array_equal(sample["actions"], actions)
 
 
-def test_state_actions_trim_41d_recording_to_20d():
-    state = np.arange(xtac_umi_policy.RECORDING_DIM, dtype=np.float32)
-    actions = state[None] + np.arange(12, dtype=np.float32)[:, None]
-    result = xtac_umi_policy.XtacUmiStateActions()({"state": state, "actions": actions})
-
-    np.testing.assert_array_equal(result["state"], state[: xtac_umi_policy.STATE_DIM])
-    np.testing.assert_array_equal(result["actions"], actions[:, : xtac_umi_policy.STATE_DIM])
-    assert result["state"] is not state
-    assert result["actions"] is not actions
-
-
-def test_raw_29d_recording_is_rejected_with_a_rebase_hint():
-    """A raw G1 recording's poses are not in the robot's frame; it must be re-based first."""
+@pytest.mark.parametrize("dims", [29, 41])
+def test_raw_recording_is_rejected_with_a_rebase_hint(dims):
+    """Raw G1 recordings must be re-based into the robot frame before training."""
     state_actions = xtac_umi_policy.XtacUmiStateActions()
 
     with pytest.raises(ValueError, match="rebase_umi_dataset"):
-        state_actions({"state": np.zeros(29)})
+        state_actions({"state": np.zeros(dims)})
     with pytest.raises(ValueError, match="rebase_umi_dataset"):
-        state_actions({"state": np.zeros(20), "actions": np.zeros((4, 29))})
+        state_actions({"state": np.zeros(20), "actions": np.zeros((4, dims))})
 
 
 @pytest.mark.parametrize("dims", [19, 21, 28, 30, 40, 42])

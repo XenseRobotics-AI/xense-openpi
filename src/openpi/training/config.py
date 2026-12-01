@@ -720,9 +720,8 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
     The model sees the absolute 20D TCP state, so the poses must already be in the
     robot's frame: the dataset has to be re-based onto the arms' start TCPs first
     (examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py; its output is 20D
-    and in the Flexiv TCP convention). XtacUmiStateActions also accepts 41D collector
-    vectors and drops their appended head pose and TCP velocities. This layout
-    compatibility does not replace the required coordinate-frame rebase.
+    and in the Flexiv TCP convention). Raw 29D and 41D recordings, whose poses are
+    relative to the headset at record start, are rejected by XtacUmiStateActions.
 
     With use_head_camera=True, head_camera_key selects one headset eye
     (e.g. observation.images.head_left) for base_0_rgb.
