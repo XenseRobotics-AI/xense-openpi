@@ -41,9 +41,9 @@ The homes are the Flexiv `tcp_pose` of each arm at the recipe's start joints. Ke
 `go_to_start` on so an episode begins where the training data does.
 
 A raw recording cannot be trained directly: its poses are relative to the headset
-at record start, not to the robot. `LeRobotXtacUmiDataConfig` uses the 20D re-based
-layout. It also accepts 41D collector vectors and drops their head pose and TCP
-velocities; this dimension conversion does not replace coordinate-frame re-basing.
+at record start, not to the robot. `LeRobotXtacUmiDataConfig` accepts only the 20D
+re-based layout and rejects raw 29D and 41D recordings. Re-base them first to drop
+the head pose and TCP velocities and convert the hand poses into the robot frame.
 
 ## Start the policy server
 
