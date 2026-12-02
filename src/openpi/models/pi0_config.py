@@ -36,8 +36,12 @@ class Pi0Config(_model.BaseModelConfig):
     # training-time RTC config
     enable_training_time_rtc: bool = False
     max_delay: int = 10  # steps 330ms @ 30fps
+    # Number of oldest-to-newest observation units in each training input.
+    hist_horizon: int = 1
 
     def __post_init__(self):
+        if self.hist_horizon > 1 and self.enable_training_time_rtc:
+            raise ValueError("Temporal observation history is incompatible with training-time RTC.")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -58,7 +62,8 @@ class Pi0Config(_model.BaseModelConfig):
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
-        image_spec = jax.ShapeDtypeStruct([batch_size, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+        history_shape = (self.hist_horizon,) if self.hist_horizon > 1 else ()
+        image_spec = jax.ShapeDtypeStruct([batch_size, *history_shape, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
 
         with at.disable_typechecking():

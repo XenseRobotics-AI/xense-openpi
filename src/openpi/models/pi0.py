@@ -1,5 +1,5 @@
 import logging
-from typing import Unpack, override
+from typing import TypedDict, Unpack, override
 
 import einops
 import flax.nnx as nnx
@@ -14,6 +14,12 @@ import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 
 logger = logging.getLogger("openpi")
+
+
+class _Memory(TypedDict):
+    memory_kv_cache: _gemma.KVCache | None
+    memory_prefix_mask: at.Bool[at.Array, "b s"] | None
+    memory_unit_count: int | at.Int[at.Array, ""]
 
 
 def _encode_image_views_as_batch(image_encoder, images):
@@ -110,7 +116,10 @@ class Pi0(_model.BaseModel):
                 dtype_mm=config.dtype,
             )
         )
-        img.lazy_init(next(iter(config.fake_obs().images.values())), train=False, rngs=rngs)
+        image = next(iter(config.fake_obs().images.values()))
+        if image.ndim == 5:
+            image = image[:, 0]
+        img.lazy_init(image, train=False, rngs=rngs)
         self.PaliGemma = nnx.Dict(llm=llm, img=img)
         self.action_in_proj = nnx.Linear(config.action_dim, action_expert_config.width, rngs=rngs)
         if config.pi05:
@@ -128,21 +137,28 @@ class Pi0(_model.BaseModel):
         self._enable_training_time_rtc = config.enable_training_time_rtc
         self._max_delay = config.max_delay
         self._batch_image_views = config.batch_image_views
+        self.hist_horizon = config.hist_horizon
 
     @at.typecheck
     def embed_prefix(
         self, obs: _model.Observation
     ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        images = obs.images
+        first_image = next(iter(images.values()), None)
+        batch_size = obs.state.shape[0]
+        unit_count = 1
+        if first_image is not None and first_image.ndim == 5:
+            unit_count = first_image.shape[1]
+            images = {name: image.reshape((-1, *image.shape[2:])) for name, image in images.items()}
+
         input_mask = []
-        ar_mask = []
         tokens = []
-        # embed images
         batched_image_tokens = (
-            _encode_image_views_as_batch(self.PaliGemma.img, obs.images) if self._batch_image_views else None
+            _encode_image_views_as_batch(self.PaliGemma.img, images) if self._batch_image_views else None
         )
-        for name in obs.images:
+        for name, image in images.items():
             if batched_image_tokens is None:
-                image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+                image_tokens, _ = self.PaliGemma.img(image, train=False)
             else:
                 image_tokens = batched_image_tokens[name]
 
@@ -150,24 +166,34 @@ class Pi0(_model.BaseModel):
             input_mask.append(
                 einops.repeat(
                     obs.image_masks[name],
-                    "b -> b s",
+                    "b -> (b t) s",
+                    t=unit_count,
                     s=image_tokens.shape[1],
                 )
             )
-            # image tokens attend to each other
-            ar_mask += [False] * image_tokens.shape[1]
 
-        # add language (aka tokenized inputs)
+        # Each unit contains all camera views followed by the same prompt.
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
+            prompt_mask = obs.tokenized_prompt_mask
+            if unit_count > 1:
+                tokenized_inputs = jnp.repeat(tokenized_inputs, unit_count, axis=0)
+                prompt_mask = jnp.repeat(prompt_mask, unit_count, axis=0)
             tokens.append(tokenized_inputs)
-            input_mask.append(obs.tokenized_prompt_mask)
-            # full attention between image and language inputs
-            ar_mask += [False] * tokenized_inputs.shape[1]
+            input_mask.append(prompt_mask)
         tokens = jnp.concatenate(tokens, axis=1)
         input_mask = jnp.concatenate(input_mask, axis=1)
-        ar_mask = jnp.array(ar_mask)
-        return tokens, input_mask, ar_mask
+        unit_len = tokens.shape[1]
+        prefix_len = unit_count * unit_len
+        if self.hist_horizon > 1:
+            ar_mask = jnp.tile(jnp.arange(unit_len) == 0, unit_count)
+        else:
+            ar_mask = jnp.zeros(prefix_len, dtype=jnp.bool_)
+        return (
+            tokens.reshape((batch_size, prefix_len, tokens.shape[-1])),
+            input_mask.reshape((batch_size, prefix_len)),
+            ar_mask,
+        )
 
     @at.typecheck
     def embed_suffix(
@@ -259,7 +285,10 @@ class Pi0(_model.BaseModel):
         actions: _model.Actions,
     ) -> at.Float[at.Array, "*b ah"]:
         """Standard Pi0 loss computation."""
-        noise_rng, time_rng = jax.random.split(rng)
+        if self.hist_horizon > 1:
+            noise_rng, time_rng, mask_rng = jax.random.split(rng, 3)
+        else:
+            noise_rng, time_rng = jax.random.split(rng)
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
@@ -271,6 +300,10 @@ class Pi0(_model.BaseModel):
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+        if self.hist_horizon > 1:
+            unit_len = prefix_mask.shape[1] // self.hist_horizon
+            masked_units = jax.random.randint(mask_rng, (), 0, self.hist_horizon)
+            prefix_mask = prefix_mask & (jnp.arange(prefix_mask.shape[1]) >= masked_units * unit_len)
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
@@ -345,9 +378,6 @@ class Pi0(_model.BaseModel):
         **kwargs: Unpack[_model.ActionSelectKwargs],
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
-        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
-        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
-        dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
@@ -357,6 +387,55 @@ class Pi0(_model.BaseModel):
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        return self._denoise_actions(observation, noise, num_steps, prefix_mask, kv_cache)
+
+    def reset_memory(self, memory: _Memory) -> _Memory:
+        """Clear and return memory for the next observation unit."""
+        memory["memory_kv_cache"] = None
+        memory["memory_prefix_mask"] = None
+        memory["memory_unit_count"] = 0
+        return memory
+
+    def sample_actions_with_memory(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        memory: _Memory,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> tuple[_model.Actions, _Memory]:
+        """Append one observation unit to the cached prefix and sample actions."""
+        if any(image.ndim != 4 for image in observation.images.values()):
+            raise ValueError("Memory sampling expects one image per camera with shape (b, H, W, C).")
+
+        observation = _model.preprocess_observation(None, observation, train=False)
+        if noise is None:
+            noise = jax.random.normal(rng, (observation.state.shape[0], self.action_horizon, self.action_dim))
+
+        prefix_tokens, unit_mask, unit_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(unit_mask, unit_ar_mask)
+        prefix_mask = unit_mask
+        memory_prefix_mask = memory["memory_prefix_mask"]
+        if memory_prefix_mask is not None:
+            cached_attn_mask = einops.repeat(memory_prefix_mask, "b p -> b s p", s=unit_mask.shape[1])
+            prefix_attn_mask = jnp.concatenate([cached_attn_mask, prefix_attn_mask], axis=-1)
+            prefix_mask = jnp.concatenate([memory_prefix_mask, unit_mask], axis=-1)
+        positions = (jnp.cumsum(prefix_mask, axis=1) - 1)[:, -unit_mask.shape[1] :]
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions, kv_cache=memory["memory_kv_cache"]
+        )
+        new_memory = {
+            "memory_kv_cache": kv_cache,
+            "memory_prefix_mask": prefix_mask,
+            "memory_unit_count": memory["memory_unit_count"] + 1,
+        }
+        return self._denoise_actions(observation, noise, num_steps, prefix_mask, kv_cache), new_memory
+
+    def _denoise_actions(self, observation, noise, num_steps, prefix_mask, kv_cache):
+        # Integrate from noise at t=1 to the target distribution at t=0.
+        dt = -1.0 / num_steps
+        batch_size = observation.state.shape[0]
 
         def get_v_t(x_t, time, obs):  # equivalent to denoise_step in PyTorch
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
@@ -374,7 +453,7 @@ class Pi0(_model.BaseModel):
             assert full_attn_mask.shape == (
                 batch_size,
                 suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                prefix_mask.shape[1] + suffix_tokens.shape[1],
             )
             # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
             pos = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1

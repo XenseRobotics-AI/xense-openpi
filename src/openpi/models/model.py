@@ -93,8 +93,8 @@ class Observation(Generic[ArrayT]):
     that should be produced by the data transforms.
     """
 
-    # Images, in [-1, 1] float32.
-    images: dict[str, at.Float[ArrayT, "*b h w c"]]
+    # Images, in [-1, 1] float32, optionally with a time axis before height and width.
+    images: dict[str, at.Float[ArrayT, "*image_batch h w c"]]
     # Image masks, with same keys as images.
     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
     # Low-dimensional robot state.
@@ -167,6 +167,9 @@ def preprocess_observation(
     out_images = {}
     for key in image_keys:
         image = observation.images[key]
+        history_shape = image.shape[:2] if image.ndim == 5 else None
+        if history_shape is not None:
+            image = image.reshape((-1, *image.shape[2:]))
         if image.shape[1:3] != image_resolution:
             logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
             image = image_tools.resize_with_pad(image, *image_resolution)
@@ -192,6 +195,8 @@ def preprocess_observation(
             # Back to [-1, 1].
             image = image * 2.0 - 1.0
 
+        if history_shape is not None:
+            image = image.reshape((*history_shape, *image.shape[1:]))
         out_images[key] = image
 
     # obtain mask
