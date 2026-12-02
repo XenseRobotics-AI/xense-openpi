@@ -112,8 +112,9 @@ class BiEliteOutputs(transforms.DataTransformFn):
 
 def _convert_image(img) -> np.ndarray:
     img = np.asarray(img)
+    if img.ndim not in (3, 4):
+        raise ValueError(f"Expected a CHW image or a TCHW history, got shape {img.shape}.")
     # Convert to uint8 if using float images.
     if np.issubdtype(img.dtype, np.floating):
         img = (255 * img).astype(np.uint8)
-    # Convert from [channel, height, width] to [height, width, channel].
-    return einops.rearrange(img, "c h w -> h w c")
+    return einops.rearrange(img, "... c h w -> ... h w c")

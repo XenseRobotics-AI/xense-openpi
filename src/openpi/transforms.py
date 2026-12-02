@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import random
 import re
 from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
 
@@ -188,6 +189,27 @@ class ResizeImages(DataTransformFn):
 
     def __call__(self, data: DataDict) -> DataDict:
         data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class TemporalJitter(DataTransformFn):
+    """Draw one shared offset per key, so each camera can shift up to two frames with the default range."""
+
+    jitter_range: Sequence[int]
+    hist_interval: int
+    hist_horizon: int
+    hist_sequence_keys: Sequence[str]
+    enable_jitter: bool
+
+    def __call__(self, data: DataDict) -> DataDict:
+        for key in self.hist_sequence_keys:
+            frames = data[key]
+            last = frames.shape[0] - 1
+            base_offset = random.choice(self.jitter_range) if self.enable_jitter else 0
+            steps = np.arange(self.hist_horizon - 1, -1, -1) * self.hist_interval
+            indices = np.clip(last - steps + base_offset, 0, last)
+            data[key] = np.stack([frames[index] for index in indices], axis=0)
         return data
 
 

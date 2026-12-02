@@ -291,28 +291,66 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    hist_horizon = getattr(model_config, "hist_horizon", 1)
+    if hist_horizon > 1 and data_config.tactile:
+        raise ValueError("Image history does not support tactile streams. Set `tactile: false` or `hist_horizon: 1`.")
+
     dataset_root = _config.resolve_dataset_root(data_config)
     logging.info(f"LeRobot dataset {repo_id!r}: root={dataset_root or '<LeRobot default cache>'}")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=dataset_root)
+    video_keys = dataset_meta.video_keys
+    decode_video_keys = _resolve_decode_video_keys(data_config, video_keys)
+    delta_timestamps = {
+        key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+    }
+
+    history_transform = None
+    if hist_horizon > 1:
+        history_keys = data_config.hist_sequence_keys or tuple(key for key in video_keys if key in decode_video_keys)
+        if not history_keys:
+            raise ValueError(
+                "Set `hist_sequence_keys` to use image history with a dataset that decodes no video streams."
+            )
+        if skipped_keys := sorted((set(history_keys) & set(video_keys)) - decode_video_keys):
+            raise ValueError(f"Image history requires video streams that are not decoded: {skipped_keys}.")
+        if action_keys := sorted(set(history_keys) & delta_timestamps.keys()):
+            raise ValueError(f"History keys must not overwrite action timestamps: {action_keys}.")
+        if data_config.hist_interval < 1:
+            raise ValueError("`hist_interval` must be positive for image history.")
+
+        first_frame = -(hist_horizon - 1) * data_config.hist_interval
+        history_timestamps = [t / dataset_meta.fps for t in range(first_frame, 1)]
+        delta_timestamps.update(dict.fromkeys(history_keys, history_timestamps))
+        history_transform = _transforms.TemporalJitter(
+            jitter_range=data_config.jitter_range,
+            hist_interval=data_config.hist_interval,
+            hist_horizon=hist_horizon,
+            hist_sequence_keys=history_keys,
+            enable_jitter=data_config.enable_jitter,
+        )
+
     dataset = SelectiveVideoLeRobotDataset(
         data_config.repo_id,
         root=dataset_root,
         video_backend=data_config.video_backend,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
+        delta_timestamps=delta_timestamps,
         # Increase tolerance_s slightly to handle floating-point precision issues in video timestamps.
         # The default 1e-4 can fail when timestamp differences are exactly at the boundary.
         tolerance_s=1e-2,
     )
-    dataset.decode_video_keys = _resolve_decode_video_keys(data_config, dataset_meta.video_keys)
+    dataset.decode_video_keys = decode_video_keys
 
+    transforms: list[_transforms.DataTransformFn] = []
     if data_config.prompt_from_task:
         # Convert v3.0 tasks DataFrame to v2.1 compatible dict format
         # In v3.0, tasks is a DataFrame with task names as index and task_index as column
         # We need to convert it to {task_index: task_name} dict format
         tasks_dict = _convert_tasks_to_dict(dataset_meta.tasks)
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(tasks_dict)])
+        transforms.append(_transforms.PromptFromLeRobotTask(tasks_dict))
+    if history_transform is not None:
+        transforms.append(history_transform)
+    if transforms:
+        return TransformedDataset(dataset, transforms)
 
     return dataset
 

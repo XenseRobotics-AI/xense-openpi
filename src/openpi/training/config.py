@@ -98,6 +98,13 @@ class DataConfig:
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
 
+    # Image history uses the model's hist_horizon and these frame sampling settings.
+    hist_interval: int = 1
+    jitter_range: tuple[int, ...] = (-2, -1, 0, 1, 2)
+    enable_jitter: bool = False
+    # Raw LeRobot keys. An empty selection uses the decoded video keys.
+    hist_sequence_keys: Sequence[str] = ()
+
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
