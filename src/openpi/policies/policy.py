@@ -53,8 +53,11 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._hist_horizon = getattr(model, "hist_horizon", 1)
 
         if self._is_pytorch_model:
+            if self._hist_horizon > 1:
+                raise ValueError("Memory inference requires a JAX model")
             self._model = self._model.to(pytorch_device)
             self._model.eval()
             # Mirror the JAX path: prefer the RTC sampler when the model was
@@ -67,8 +70,10 @@ class Policy(BasePolicy):
             else:
                 self._sample_actions = model.sample_actions
         else:
-            # JAX model setup - choose sample method based on training_time_rtc config
-            if getattr(model, "_enable_training_time_rtc", False) and hasattr(
+            if self._hist_horizon > 1:
+                self._sample_actions_with_memory = nnx_utils.module_jit(model.sample_actions_with_memory)
+                self._memory = {"memory_kv_cache": None, "memory_prefix_mask": None, "memory_unit_count": 0}
+            elif getattr(model, "_enable_training_time_rtc", False) and hasattr(
                 model, "training_time_rtc_sample_actions"
             ):
                 logging.info("Using training_time_rtc_sample_actions for inference")
@@ -79,6 +84,14 @@ class Policy(BasePolicy):
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None, **kwargs) -> dict:  # type: ignore[misc]
+        step = kwargs.pop("step", None)
+        reset_memory = kwargs.pop("reset_memory", False)
+        if self._hist_horizon > 1:
+            if not isinstance(step, int) or isinstance(step, bool):
+                raise ValueError("Memory inference requires an integer step")
+            if not isinstance(reset_memory, bool):
+                raise ValueError("reset_memory must be a boolean")
+
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -152,10 +165,18 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        outputs = {
-            "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
-        }
+        if self._hist_horizon > 1:
+            if reset_memory or step % self._hist_horizon == 0:
+                self._memory = self._model.reset_memory(self._memory)
+            actions, self._memory = self._sample_actions_with_memory(
+                sample_rng_or_pytorch_device, observation, self._memory, **sample_kwargs
+            )
+            outputs = {"state": inputs["state"], "actions": actions}
+        else:
+            outputs = {
+                "state": inputs["state"],
+                "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
+            }
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
@@ -189,8 +210,8 @@ class PolicyRecorder(_base_policy.BasePolicy):
         self._record_step = 0
 
     @override
-    def infer(self, obs: dict) -> dict:  # type: ignore[misc]
-        results = self._policy.infer(obs)
+    def infer(self, obs: dict, **kwargs) -> dict:  # type: ignore[misc]
+        results = self._policy.infer(obs, **kwargs)
 
         data = {"inputs": obs, "outputs": results}
         data = flax.traverse_util.flatten_dict(data, sep="/")

@@ -48,6 +48,9 @@ def create_trained_policy(
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
+    hist_horizon = getattr(train_config.model, "hist_horizon", 1)
+    if is_pytorch and hist_horizon > 1:
+        raise ValueError("Memory inference requires a JAX model")
 
     logging.info("Loading model...")
     if is_pytorch:
@@ -72,6 +75,13 @@ def create_trained_policy(
         except ImportError:
             pytorch_device = "cpu"
 
+    metadata = dict(train_config.policy_metadata or {})
+    metadata["memory"] = {
+        "format": "streampi-v1",
+        "hist_horizon": hist_horizon,
+        "hist_interval": getattr(data_config, "hist_interval", 1),
+    }
+
     return _policy.Policy(
         model,
         transforms=[
@@ -88,7 +98,7 @@ def create_trained_policy(
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=train_config.policy_metadata,
+        metadata=metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
     )

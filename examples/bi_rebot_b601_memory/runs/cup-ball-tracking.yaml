@@ -1,0 +1,6 @@
+robot_recipe: dm-taccap00-09
+task: Track the swapped cups and lift the one with the ball underneath.
+runtime_hz: 30.0
+replan_steps: 5
+action_horizon: 50
+num_episodes: 1

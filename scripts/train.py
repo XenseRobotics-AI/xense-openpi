@@ -256,9 +256,14 @@ def main(config: _config.TrainConfig):
 
     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
 
-    # Log images from first batch to sanity check.
+    # Log images from first batch to sanity check. With temporal history each
+    # image is (T, H, W, C); log the newest frame, since wandb.Image needs HWC.
+    def _newest_frame(img, index):
+        array = np.array(img[index])
+        return array[-1] if array.ndim == 4 else array
+
     images_to_log = [
-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
+        wandb.Image(np.concatenate([_newest_frame(img, i) for img in batch[0].images.values()], axis=1))
         for i in range(min(5, len(next(iter(batch[0].images.values())))))
     ]
     wandb.log({"camera_views": images_to_log}, step=0)
