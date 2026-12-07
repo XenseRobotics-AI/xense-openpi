@@ -8,13 +8,14 @@ just moves the wrong arm. These tests pin the agreement.
 
 import numpy as np
 import pytest
+import torch
 
 from openpi.policies import xtac_umi_policy
 from openpi.training import config as _config
 import openpi.transforms as _transforms
 
 # The shipped absolute-state config: trained on data re-based onto the arms' start TCPs.
-_REBASED_EXAMPLE_CONFIG = "pi05_base_xtac_umi_g1_clean_plates_fwd04_rebased_1014_h100"
+_REBASED_EXAMPLE_CONFIG = "pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100"
 
 
 def _example(*, with_head: bool = False, with_actions: bool = False) -> dict:
@@ -48,10 +49,57 @@ def test_inputs_use_head_camera_fills_and_unmasks_base_slot():
 
 def test_inputs_head_camera_ignored_unless_enabled():
     """A client may send `head` for compatibility; it must not leak into the slot."""
-    result = xtac_umi_policy.XtacUmiInputs()(_example(with_head=True))
+    sample = _example()
+    sample["images"]["head"] = None
+    sample["head_valid"] = "invalid unless ignored"
+    result = xtac_umi_policy.XtacUmiInputs()(sample)
 
     assert result["image_mask"]["base_0_rgb"] == np.False_
     assert not result["image"]["base_0_rgb"].any()
+
+
+@pytest.mark.parametrize("head_valid", [True, 1, 1.0, np.True_, np.int64(1), torch.tensor(1, dtype=torch.bool)])
+def test_inputs_require_and_use_valid_head(head_valid):
+    transform = xtac_umi_policy.XtacUmiInputs(use_head_camera=True)
+    sample = _example()
+    sample["head_valid"] = head_valid
+    with pytest.raises(ValueError, match="use_head_camera=True but no 'head' image"):
+        transform(sample)
+
+    head = np.full((3, 224, 224), 128, dtype=np.uint8)
+    sample["images"]["head"] = head
+    result = transform(sample)
+    assert result["image_mask"]["base_0_rgb"] is np.True_
+    np.testing.assert_array_equal(result["image"]["base_0_rgb"], head.transpose(1, 2, 0))
+
+
+@pytest.mark.parametrize("placeholder", [{}, {"head": None}, {"head": np.zeros(2)}, {"head": np.ones((3, 2, 2))}])
+def test_inputs_skip_invalid_head_frames(placeholder):
+    sample = _example()
+    sample["head_valid"] = 0
+    sample["images"].update(placeholder)
+    result = xtac_umi_policy.XtacUmiInputs(use_head_camera=True)(sample)
+
+    assert result["image_mask"]["base_0_rgb"] is np.False_
+    np.testing.assert_array_equal(result["image"]["base_0_rgb"], np.zeros_like(result["image"]["left_wrist_0_rgb"]))
+
+
+def test_inputs_stack_head_validity_per_sample():
+    transform = xtac_umi_policy.XtacUmiInputs(use_head_camera=True)
+    samples = [dict(_example(with_head=True), head_valid=torch.tensor(value)) for value in (0, 1)]
+    masks = np.stack([transform(sample)["image_mask"]["base_0_rgb"] for sample in samples])
+
+    assert masks.dtype == np.bool_
+    np.testing.assert_array_equal(masks, [False, True])
+
+
+@pytest.mark.parametrize(
+    "head_valid",
+    [0.5, 2, "1", None, 1 + 0j, [1], np.array(1), np.array([1]), torch.tensor([1]), torch.tensor(0.5)],
+)
+def test_inputs_reject_invalid_head_valid_scalars(head_valid):
+    with pytest.raises(ValueError, match="head_valid must be a bool or a numeric scalar equal to 0 or 1"):
+        xtac_umi_policy.XtacUmiInputs(use_head_camera=True)(dict(_example(with_head=True), head_valid=head_valid))
 
 
 def test_inputs_reject_missing_wrist_and_missing_head():
@@ -137,6 +185,12 @@ def test_data_config_repack_tracks_use_head_camera():
 
     assert set(repack_images(use_head_camera=False)) == {"left_wrist", "right_wrist"}
     assert set(repack_images(use_head_camera=True)) == {"head", "left_wrist", "right_wrist"}
+
+
+def test_data_config_head_valid_requires_head_camera(tmp_path):
+    factory = _config.LeRobotXtacUmiDataConfig(head_valid_key="observation.head_valid")
+    with pytest.raises(ValueError, match="head_valid_key requires use_head_camera=True"):
+        factory.create(tmp_path, _config.pi0_config.Pi0Config(pi05=True))
 
 
 def test_rebased_pipeline_round_trip_and_stats_match(tmp_path, monkeypatch):

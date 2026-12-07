@@ -19,9 +19,10 @@ Only what training reads is kept: ``observation.state``, ``action``, the index, 
 and task columns, and the two wrist cameras. Statistics of state and action are rebuilt
 from the merged values, per episode and in ``meta/stats.json``.
 
-Videos are hard-linked and never re-encoded. The UMI files keep their names, and the robot
-files get the file indices after them. Each episode keeps its own from/to timestamps,
-which still hold because the files are unchanged.
+Source videos are hard-linked. The UMI files keep their names, and the robot files get
+the file indices after them. Real video references keep their original from/to timestamps.
+With ``--head-camera-key``, the robot head camera is included. UMI episodes without a head
+camera share one black video and have ``observation.head_valid`` set to false.
 
 The two sources record the wrist cameras at different resolutions. ``meta/info.json``
 declares one shape per camera, and it keeps the UMI's, so that shape is wrong for the
@@ -37,6 +38,7 @@ ids, the episodes and frames that came from each, the dim order and the linked f
 """
 
 import dataclasses
+from fractions import Fraction
 import json
 import logging
 import os
@@ -54,8 +56,10 @@ logger = logging.getLogger(__name__)
 
 VECTOR_KEYS = ("observation.state", "action")
 VIDEO_KEYS = ("observation.images.left_wrist", "observation.images.right_wrist")
+HEAD_VALID_KEY = "observation.head_valid"
 FRAME_COLUMNS = ("timestamp", "frame_index", "episode_index", "index", "task_index")
 VIDEO_FIELDS = ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+HEAD_TIMESTAMP_TOLERANCE_S = 1e-4  # LeRobot's default decoding tolerance.
 TCP_AXES = ("x", "y", "z", "r1", "r2", "r3", "r4", "r5", "r6")
 UMI_NAMES = [
     *(f"left_tcp.{axis}" for axis in TCP_AXES),
@@ -75,6 +79,8 @@ class Args:
     # Dataset root containing org/name dirs; defaults to $HF_LEROBOT_HOME (~/.cache/huggingface/lerobot).
     lerobot_home: pathlib.Path | None = None
     overwrite: bool = False
+    # Optional video feature to retain, e.g. observation.images.head.
+    head_camera_key: str | None = None
 
 
 @dataclasses.dataclass
@@ -136,6 +142,111 @@ def _video_path(info: dict, key: str, chunk: int, file: int) -> str:
     return name
 
 
+@dataclasses.dataclass(frozen=True)
+class _HeadVideoSpec:
+    height: int
+    width: int
+    fps: Fraction
+    codec: str
+    # Sources can use different pixel formats for the same codec. Synthetic video uses the robot's format.
+    pixel_format: str = dataclasses.field(compare=False)
+
+
+def _head_video_spec(source: Source, key: str, expected: _HeadVideoSpec | None = None) -> _HeadVideoSpec:
+    import av
+
+    feature = source.info["features"].get(key)
+    if not feature or feature.get("dtype") != "video":
+        raise SystemExit(f"{source.root}: head camera {key!r} must be declared as a video feature")
+    columns = [f"videos/{key}/{field}" for field in VIDEO_FIELDS]
+    if missing := [column for column in columns if column not in source.episodes]:
+        raise SystemExit(f"{source.root}: missing head video episode columns: {missing}")
+    references = source.episodes[columns]
+    if not all(pd.api.types.is_numeric_dtype(dtype) for dtype in references.dtypes):
+        raise SystemExit(f"{source.root}: head video references for {key!r} must be numeric")
+    values = references.to_numpy(dtype=np.float64, na_value=np.nan)
+    indices, starts, ends = values[:, :2], values[:, 2], values[:, 3]
+    if not np.isfinite(values).all() or (indices < 0).any() or (np.floor(indices) != indices).any():
+        raise SystemExit(f"{source.root}: head video references for {key!r} require valid file indices and timestamps")
+    if (starts < 0).any() or (ends <= starts).any():
+        raise SystemExit(f"{source.root}: head video references for {key!r} require 0 <= from_timestamp < to_timestamp")
+
+    first_spec = expected
+    files = video_files(source.episodes, key)
+    if not files:
+        raise SystemExit(f"{source.root}: no head video files referenced for {key!r}")
+    for chunk, file in files:
+        path = source.root / _video_path(source.info, key, chunk, file)
+        if not path.is_file():
+            raise SystemExit(f"Missing head video file: {path}")
+        try:
+            with av.open(str(path)) as container:
+                stream = container.streams.video[0]
+                spec = _HeadVideoSpec(
+                    stream.height, stream.width, stream.base_rate, stream.codec.canonical_name, stream.pix_fmt
+                )
+                channels = len(stream.format.components)
+        except (av.error.FFmpegError, IndexError, AttributeError) as error:
+            raise SystemExit(f"Cannot read head video stream in {path}: {error}") from error
+        if feature.get("shape") != [spec.height, spec.width, channels] or channels != 3:
+            raise SystemExit(
+                f"{path}: head video shape {[spec.height, spec.width, channels]} must match the declared "
+                f"RGB shape {feature.get('shape')}"
+            )
+        if spec.fps != source.info["fps"]:
+            raise SystemExit(f"{path}: head video fps {spec.fps} differs from dataset fps {source.info['fps']}")
+        actual = {
+            "video.height": spec.height,
+            "video.width": spec.width,
+            "video.fps": spec.fps,
+            "video.codec": spec.codec,
+            "video.pix_fmt": spec.pixel_format,
+            "video.channels": channels,
+        }
+        declared = feature.get("info") or {}
+        for field, value in actual.items():
+            if field in declared and declared[field] != value:
+                raise SystemExit(f"{path}: head video {field} is {value}, declared {declared[field]}")
+        if first_spec is None:
+            first_spec = spec
+        if spec != first_spec:
+            raise SystemExit(f"{path}: incompatible head video (H/W, fps or codec): {spec}; expected {first_spec}")
+    return first_spec
+
+
+def _write_black_head_video(path: pathlib.Path, spec: _HeadVideoSpec, length: int) -> None:
+    import av
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        frame_period = 1 / spec.fps
+        black = np.zeros((spec.height, spec.width, 3), dtype=np.uint8)
+        with av.open(str(path), "w", format="mp4") as container:
+            stream = container.add_stream(spec.codec, rate=spec.fps)
+            stream.width, stream.height = spec.width, spec.height
+            stream.pix_fmt = spec.pixel_format
+            # Keep random access cheap when many episodes share this clip.
+            stream.gop_size = 2
+            for index in range(length):
+                frame = av.VideoFrame.from_ndarray(black, format="rgb24")
+                frame.pts = index
+                frame.time_base = frame_period
+                container.mux(stream.encode(frame))
+            container.mux(stream.encode())
+
+        # Every UMI episode starts at frame 0 and can end at any frame in this clip.
+        decoded = 0
+        with av.open(str(path)) as container:
+            for index, frame in enumerate(container.decode(video=0)):
+                if frame.pts is None or frame.pts * frame.time_base != index * frame_period:
+                    raise ValueError(f"unexpected PTS at frame {index}: {frame.pts} with time base {frame.time_base}")
+                decoded += 1
+        if decoded != length:
+            raise ValueError(f"decoded {decoded} frames, expected {length}")
+    except (OSError, ValueError, av.error.FFmpegError) as error:
+        raise SystemExit(f"Could not encode and verify black head video {path}: {error}") from error
+
+
 def _vectors(source: Source, key: str) -> np.ndarray:
     values = np.stack(source.data[key].to_numpy())
     if values.shape[1:] != (rebase.HAND_DIM,) or values.dtype != np.float32:
@@ -176,13 +287,56 @@ def main(args: Args) -> None:
     out = pd.concat([umi.data[columns], robot_data[columns]], ignore_index=True)
     out["index"] = np.arange(len(out))
 
+    head_key = args.head_camera_key
+    video_keys, umi_episodes = VIDEO_KEYS, umi.episodes
+    head_provenance, black_video = None, None
+    if head_key is not None:
+        if head_key in (*columns, *VIDEO_KEYS, HEAD_VALID_KEY):
+            raise SystemExit(f"--head-camera-key must be distinct from existing merge columns: {head_key!r}")
+        for source in (umi, robot):
+            if HEAD_VALID_KEY in source.info["features"] or HEAD_VALID_KEY in source.data:
+                raise SystemExit(
+                    f"{source.root}: already contains {HEAD_VALID_KEY}; nested head merges are unsupported"
+                )
+        spec = _head_video_spec(robot, head_key)
+        umi_has_head = head_key in umi.info["features"]
+        head_provenance = {
+            "key": head_key,
+            "feature_source": "robot",
+            "head_valid": {"key": HEAD_VALID_KEY, "umi": umi_has_head, "robot": True},
+            "black_video": None,
+        }
+        if umi_has_head:
+            _head_video_spec(umi, head_key, expected=spec)
+        else:
+            fps = umi.info["fps"]
+            if not np.allclose(
+                umi.data["timestamp"], umi.data["frame_index"] / fps, rtol=0, atol=HEAD_TIMESTAMP_TOLERANCE_S
+            ):
+                raise SystemExit(f"{umi.root}: shared black head video requires timestamp = frame_index / {fps}")
+            umi_episodes = umi.episodes.assign(
+                **{
+                    f"videos/{head_key}/chunk_index": 0,
+                    f"videos/{head_key}/file_index": 0,
+                    f"videos/{head_key}/from_timestamp": 0.0,
+                    f"videos/{head_key}/to_timestamp": umi.episodes["length"] / fps,
+                }
+            )
+            path = _video_path(umi.info, head_key, 0, 0)
+            length = int(umi.episodes["length"].max())
+            black_video = (path, spec, length)
+            head_provenance["black_video"] = {"path": path, "episodes": [0, len(umi.episodes)], "frames": length}
+        # LeRobot serializes each shape-[1] boolean as a Parquet scalar.
+        out[HEAD_VALID_KEY] = np.repeat([umi_has_head, True], [len(umi.data), len(robot.data)])
+        video_keys = (*VIDEO_KEYS, head_key)
+
     # ---- videos: the robot files are numbered on from the last UMI file of each camera
     chunks_size = umi.info["chunks_size"]
     robot_episodes = robot.episodes.copy()
     robot_episodes["episode_index"] += len(umi.episodes)
     links, linked_files, shapes = [], {}, {}
-    for key in VIDEO_KEYS:
-        umi_files = video_files(umi.episodes, key)
+    for key in video_keys:
+        umi_files = video_files(umi_episodes, key)
         last_chunk, last_file = umi_files[-1]
         first_free = last_chunk * chunks_size + last_file + 1
         moved = {old: divmod(first_free + i, chunks_size) for i, old in enumerate(video_files(robot.episodes, key))}
@@ -191,16 +345,20 @@ def main(args: Args) -> None:
         robot_episodes[chunk_column] = [chunk for chunk, _ in new]
         robot_episodes[file_column] = [file for _, file in new]
 
+        synthetic = key == head_key and black_video is not None
         linked_files[key] = {
-            "umi": [_video_path(umi.info, key, *old) for old in umi_files],
+            "umi": [] if synthetic else [_video_path(umi.info, key, *old) for old in umi_files],
             "robot": {
                 _video_path(robot.info, key, *old): _video_path(umi.info, key, *new) for old, new in moved.items()
             },
         }
         links += [(umi.root / name, name) for name in linked_files[key]["umi"]]
         links += [(robot.root / old, new) for old, new in linked_files[key]["robot"].items()]
-        shapes[key] = {"umi": umi.info["features"][key]["shape"], "robot": robot.info["features"][key]["shape"]}
-        if shapes[key]["umi"] != shapes[key]["robot"]:
+        shapes[key] = {
+            "umi": None if synthetic else umi.info["features"][key]["shape"],
+            "robot": robot.info["features"][key]["shape"],
+        }
+        if key != head_key and shapes[key]["umi"] != shapes[key]["robot"]:
             logger.warning(
                 "%s: UMI frames are %s and robot frames are %s; info.json keeps the UMI shape",
                 key,
@@ -215,9 +373,9 @@ def main(args: Args) -> None:
         "episode_index",
         "tasks",
         "length",
-        *(f"videos/{key}/{field}" for key in VIDEO_KEYS for field in VIDEO_FIELDS),
+        *(f"videos/{key}/{field}" for key in video_keys for field in VIDEO_FIELDS),
     ]
-    episodes = pd.concat([umi.episodes[kept], robot_episodes[kept]], ignore_index=True)
+    episodes = pd.concat([umi_episodes[kept], robot_episodes[kept]], ignore_index=True)
     episodes["dataset_to_index"] = np.cumsum(episodes["length"].to_numpy())
     episodes["dataset_from_index"] = episodes["dataset_to_index"] - episodes["length"]
     for column in ("data/chunk_index", "data/file_index", "meta/episodes/chunk_index", "meta/episodes/file_index"):
@@ -235,6 +393,9 @@ def main(args: Args) -> None:
 
     info = dict(umi.info)
     info["features"] = {key: feature for key, feature in umi.info["features"].items() if key in (*columns, *VIDEO_KEYS)}
+    if head_key is not None:
+        info["features"][head_key] = robot.info["features"][head_key]
+        info["features"][HEAD_VALID_KEY] = {"dtype": "bool", "shape": [1], "names": None}
     info["total_episodes"] = len(episodes)
     info["total_frames"] = len(out)
     info["splits"] = {"train": f"0:{len(episodes)}"}
@@ -249,6 +410,8 @@ def main(args: Args) -> None:
         "video_files": linked_files,
         "video_shapes": shapes,
     }
+    if head_provenance is not None:
+        provenance["head_camera"] = head_provenance
 
     # ---- stage next to the destination so a failed write or video link leaves the old dataset alone.
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -262,6 +425,9 @@ def main(args: Args) -> None:
         (staging / "meta/info.json").write_text(json.dumps(info, indent=4))
         (staging / "meta/stats.json").write_text(json.dumps(stats, indent=4))
         (staging / "meta/merge.json").write_text(json.dumps(provenance, indent=2))
+        if black_video is not None:
+            path, spec, length = black_video
+            _write_black_head_video(staging / path, spec, length)
         for src_file, name in links:
             target = staging / name
             target.parent.mkdir(parents=True, exist_ok=True)

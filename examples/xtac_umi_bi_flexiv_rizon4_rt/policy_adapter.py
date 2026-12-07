@@ -19,27 +19,31 @@ _WRIST_CAMERAS = ("left_wrist", "right_wrist")
 class XtacUmiPolicyAdapter(_base_policy.BasePolicy):
     """Send the policy server only what an XTac-UMI checkpoint consumes.
 
-    Requests carry the 20D state, the two wrist cameras and the prompt; responses are
-    trimmed to the action chunk and timing metadata. RTC's ``prev_chunk_left_over``
-    passes through unchanged, like the state it is re-based against on the server.
+    Requests carry the 20D state, both wrist cameras, the head camera when enabled,
+    and the prompt. Responses are trimmed to the action chunk and timing metadata.
+    RTC's ``prev_chunk_left_over`` passes through unchanged, like the state it is
+    re-based against on the server.
     """
 
-    def __init__(self, inner: _base_policy.BasePolicy, *, prompt: str | None = None) -> None:
+    def __init__(
+        self, inner: _base_policy.BasePolicy, *, prompt: str | None = None, use_head_camera: bool = False
+    ) -> None:
         self._inner = inner
         self._prompt = prompt
+        self._camera_names = (*_WRIST_CAMERAS, "head") if use_head_camera else _WRIST_CAMERAS
 
     @override
     def infer(self, obs: dict, **kwargs) -> dict:
         images = obs.get("images")
         if not isinstance(images, Mapping):
             raise ValueError("Observation must contain an 'images' mapping")
-        missing = set(_WRIST_CAMERAS) - set(images)
+        missing = tuple(camera for camera in self._camera_names if images.get(camera) is None)
         if missing:
-            raise ValueError(f"Missing required wrist cameras: {tuple(sorted(missing))}")
+            raise ValueError(f"Missing required camera frames {missing}. Received camera keys {tuple(images)}.")
 
         server_obs: dict[str, Any] = {
             "state": np.asarray(obs["state"]),
-            "images": {camera: np.asarray(images[camera]) for camera in _WRIST_CAMERAS},
+            "images": {camera: np.asarray(images[camera]) for camera in self._camera_names},
         }
         prompt = obs.get("prompt", self._prompt)
         if prompt is not None:

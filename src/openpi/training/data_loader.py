@@ -279,6 +279,53 @@ def _resolve_decode_video_keys(data_config: _config.DataConfig, video_keys: Sequ
     return decode_keys & required_video_keys if required_video_keys else decode_keys
 
 
+def _is_bool_or_numeric_scalar(feature: dict) -> bool:
+    # LeRobot uses shape (1,) to declare a primitive Parquet value.
+    dtype = feature.get("dtype")
+    if not isinstance(dtype, str) or feature.get("shape") not in ((1,), [1]):
+        return False
+    try:
+        return np.dtype(dtype).kind in "buif"
+    except TypeError:
+        return False
+
+
+def _validate_required_features(
+    dataset_meta: lerobot_dataset.LeRobotDatasetMetadata, data_config: _config.DataConfig
+) -> None:
+    """Check configured feature requirements against LeRobot metadata."""
+    if not (data_config.required_video_keys or data_config.required_scalar_keys):
+        return
+
+    features = dataset_meta.features
+
+    def feature_error(key: str, expected: str, config_field: str) -> ValueError:
+        feature = features.get(key)
+        actual = "undeclared" if feature is None else f"dtype={feature.get('dtype')!r}, shape={feature.get('shape')!r}"
+        head = data_config.xtac_umi_head_camera
+        if head is not None and key in (head.head_camera_key, head.head_valid_key):
+            source_field = "head_camera_key" if config_field == "required_video_keys" else "head_valid_key"
+            hint = (
+                f"Set `{source_field}` to a matching feature, or use re-based/merged data with head video "
+                "and the configured validity column. For wrist-only training, set `use_head_camera: false` "
+                "and unset `head_valid_key`."
+            )
+        else:
+            hint = f"Use a dataset with a matching feature or update `{config_field}`."
+        return ValueError(
+            f"LeRobot dataset {dataset_meta.repo_id!r} (root={str(dataset_meta.root)!r}): "
+            f"feature {key!r} must be {expected}; got {actual}. {hint}"
+        )
+
+    for key in data_config.required_video_keys:
+        if features.get(key, {}).get("dtype") != "video":
+            raise feature_error(key, "a video feature", "required_video_keys")
+
+    for key in data_config.required_scalar_keys:
+        if not _is_bool_or_numeric_scalar(features.get(key, {})):
+            raise feature_error(key, "a boolean or numeric scalar feature with shape (1,)", "required_scalar_keys")
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig,
     action_horizon: int,
@@ -294,6 +341,7 @@ def create_torch_dataset(
     dataset_root = _config.resolve_dataset_root(data_config)
     logging.info(f"LeRobot dataset {repo_id!r}: root={dataset_root or '<LeRobot default cache>'}")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=dataset_root)
+    _validate_required_features(dataset_meta, data_config)
     dataset = SelectiveVideoLeRobotDataset(
         data_config.repo_id,
         root=dataset_root,

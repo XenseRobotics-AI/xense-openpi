@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import pathlib
@@ -11,6 +12,44 @@ import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
 import openpi.transforms as transforms
+
+
+def _check_xtac_head_camera(checkpoint_dir: pathlib.Path, train_config: _config.TrainConfig) -> None:
+    if not isinstance(train_config.data, _config.LeRobotXtacUmiDataConfig):
+        return
+
+    sidecar = checkpoint_dir / "assets" / "xtac_umi_head_camera.json"
+    try:
+        contents = sidecar.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        logging.warning(
+            "Legacy XTac-UMI checkpoint %s has no recorded training use_head_camera setting.", checkpoint_dir
+        )
+        return
+
+    try:
+        recorded = json.loads(contents)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid XTac-UMI head camera metadata in {sidecar}: {error}") from error
+    trained_use_head_camera = recorded.get("use_head_camera") if isinstance(recorded, dict) else None
+    if not isinstance(trained_use_head_camera, bool):
+        raise ValueError(f"Expected a boolean use_head_camera in {sidecar}")
+
+    serve_use_head_camera = train_config.data.use_head_camera
+    if trained_use_head_camera != serve_use_head_camera:
+        raise ValueError(
+            f"XTac-UMI checkpoint {checkpoint_dir} was trained with use_head_camera={trained_use_head_camera}, "
+            f"but the serve YAML specifies use_head_camera={serve_use_head_camera}."
+        )
+
+
+def _policy_metadata(train_config: _config.TrainConfig) -> dict[str, Any] | None:
+    if not isinstance(train_config.data, _config.LeRobotXtacUmiDataConfig):
+        return train_config.policy_metadata
+    return {
+        **(train_config.policy_metadata or {}),
+        "xtac_umi_use_head_camera": train_config.data.use_head_camera,
+    }
 
 
 def create_trained_policy(
@@ -44,6 +83,7 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    _check_xtac_head_camera(checkpoint_dir, train_config)
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
@@ -88,7 +128,7 @@ def create_trained_policy(
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=train_config.policy_metadata,
+        metadata=_policy_metadata(train_config),
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
     )

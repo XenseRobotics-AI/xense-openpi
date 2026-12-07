@@ -53,3 +53,23 @@ def test_missing_wrist_camera_is_rejected():
     del observation["images"]["right_wrist"]
     with pytest.raises(ValueError, match="right_wrist"):
         XtacUmiPolicyAdapter(_EchoPolicy()).infer(observation)
+
+
+def test_head_enabled_forwards_all_required_cameras():
+    inner = _EchoPolicy()
+    observation = _observation()
+    observation["images"]["head"] = np.full((3, 224, 224), 42, dtype=np.uint8)
+    observation["images"]["head_depth"] = np.zeros((224, 224), dtype=np.uint16)
+
+    XtacUmiPolicyAdapter(inner, use_head_camera=True).infer(observation)
+
+    assert set(inner.request["images"]) == {"left_wrist", "right_wrist", "head"}
+    np.testing.assert_array_equal(inner.request["images"]["head"], observation["images"]["head"])
+
+
+def test_head_enabled_rejects_missing_head_and_reports_received_cameras():
+    observation = _observation()
+    del observation["images"]["head"]
+
+    with pytest.raises(ValueError, match=r"head.*Received camera keys.*left_wrist.*right_wrist"):
+        XtacUmiPolicyAdapter(_EchoPolicy(), use_head_camera=True).infer(observation)

@@ -7,6 +7,7 @@ unchanged and that every episode still points at its own frames and video file.
 
 import dataclasses
 import errno
+from fractions import Fraction
 import json
 
 import numpy as np
@@ -27,7 +28,7 @@ UMI_LENGTHS, UMI_FILES = [4, 3, 5], {LEFT: [0, 1, 2], RIGHT: [0, 0, 1], HEAD: [0
 ROBOT_LENGTHS, ROBOT_FILES = [6, 2], {LEFT: [0, 0], RIGHT: [0, 0], HEAD: [0, 0]}
 
 
-def _write_source(root, names, lengths, files, *, height, fps=30, task="pick up the cube", seed=0):
+def _write_source(root, names, lengths, files, *, height, fps=30, task="pick up the cube", seed=0, stub_videos=True):
     """Minimal LeRobot v3 tree with random vectors. ``files[key][e]`` is the video file of episode ``e``."""
     rng = np.random.default_rng(seed)
     rows, meta = [], []
@@ -53,9 +54,10 @@ def _write_source(root, names, lengths, files, *, height, fps=30, task="pick up 
             episode_meta[f"videos/{key}/file_index"] = file_of[e]
             episode_meta[f"videos/{key}/from_timestamp"] = start
             episode_meta[f"videos/{key}/to_timestamp"] = start + length / fps
-            video = root / f"videos/{key}/chunk-000/file-{file_of[e]:03d}.mp4"
-            video.parent.mkdir(parents=True, exist_ok=True)
-            video.write_text(f"{root.name} {key} {file_of[e]}")
+            if stub_videos:
+                video = root / f"videos/{key}/chunk-000/file-{file_of[e]:03d}.mp4"
+                video.parent.mkdir(parents=True, exist_ok=True)
+                video.write_text(f"{root.name} {key} {file_of[e]}")
         meta.append(episode_meta)
     frames = pd.DataFrame(rows)
     (root / "data/chunk-000").mkdir(parents=True)
@@ -252,3 +254,252 @@ def test_failed_hard_link_keeps_the_destination(tmp_path, monkeypatch):
         _merge(tmp_path)
     assert sentinel.read_text() == "keep existing dataset"
     assert not list(sentinel.parent.parent.glob(".dst-*"))
+
+
+_FPS = 30
+_HEIGHT, _WIDTH = 24, 32
+_ROBOT_HEAD_PREROLL = 2
+_INFO = "meta/info.json"
+_FRAMES = "data/chunk-000/file-000.parquet"
+_EPISODES = "meta/episodes/chunk-000/file-000.parquet"
+_HEAD_FILE_0 = f"videos/{HEAD}/chunk-000/file-000.mp4"
+_HEAD_FILE_1 = f"videos/{HEAD}/chunk-000/file-001.mp4"
+
+
+def _encode_test_video(av, path, *, width, length, codec, fps=_FPS):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream(codec, rate=fps)
+        stream.height, stream.width = _HEIGHT, width
+        stream.pix_fmt = "yuv420p"
+        stream.gop_size = 2
+        for index in range(length):
+            rgb = np.full((_HEIGHT, width, 3), 30 + 12 * index, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            frame.pts, frame.time_base = index, Fraction(1, fps)
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode())
+
+
+def _head_sources(tmp_path, *, umi_has_head=False, umi_head_width=_WIDTH, umi_head_codec="libx264"):
+    import av
+
+    args = merge.Args("Xense/umi", "Xense/robot", "Xense/dst", tmp_path, overwrite=True, head_camera_key=HEAD)
+    umi_files = UMI_FILES if umi_has_head else {key: UMI_FILES[key] for key in merge.VIDEO_KEYS}
+    for repo_id, names, lengths, files in (
+        (args.umi_repo_id, UMI_NAMES, UMI_LENGTHS, umi_files),
+        (args.robot_repo_id, ROBOT_NAMES, ROBOT_LENGTHS, ROBOT_FILES),
+    ):
+        root = tmp_path / repo_id
+        is_robot = repo_id == args.robot_repo_id
+        _write_source(root, names, lengths, files, height=_HEIGHT, stub_videos=False)
+        info = json.loads((root / _INFO).read_text())
+        info["codebase_version"] = "v3.0"
+        info["data_path"] = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+        info["features"]["timestamp"]["dtype"] = "float32"
+        episodes = pd.read_parquet(root / _EPISODES)
+        for key, file_indices in files.items():
+            width, codec = _WIDTH, "libx264"
+            preroll = 0
+            if key == HEAD:
+                if is_robot:
+                    preroll = _ROBOT_HEAD_PREROLL
+                    for field in ("from_timestamp", "to_timestamp"):
+                        episodes[f"videos/{HEAD}/{field}"] += preroll / _FPS
+                else:
+                    width, codec = umi_head_width, umi_head_codec
+                info["features"][key].update(
+                    names=["height", "width", "channels"] if is_robot else ["h", "w", "c"],
+                    info={
+                        "video.height": _HEIGHT,
+                        "video.width": width,
+                        "video.codec": av.Codec(codec, "w").canonical_name,
+                        "video.pix_fmt": "yuv420p",
+                        "video.fps": _FPS,
+                        "video.channels": 3,
+                        "has_audio": False,
+                    },
+                )
+            info["features"][key]["shape"] = [_HEIGHT, width, 3]
+            for file_index in sorted(set(file_indices)):
+                path = root / info["video_path"].format(video_key=key, chunk_index=0, file_index=file_index)
+                length = sum(n for n, index in zip(lengths, file_indices, strict=True) if index == file_index)
+                _encode_test_video(av, path, width=width, length=length + preroll, codec=codec)
+        (root / _INFO).write_text(json.dumps(info))
+        episodes.to_parquet(root / _EPISODES)
+    return args
+
+
+def test_missing_umi_head_shares_one_black_video_and_keeps_robot_offsets(tmp_path, monkeypatch):
+    import av
+    import datasets
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "hf-cache")
+    args = _head_sources(tmp_path)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    robot = tmp_path / args.robot_repo_id
+    episodes = pd.read_parquet(dst / _EPISODES)
+    robot_episodes = pd.read_parquet(robot / _EPISODES)
+
+    np.testing.assert_array_equal(episodes[f"videos/{HEAD}/chunk_index"], 0)
+    np.testing.assert_array_equal(episodes[f"videos/{HEAD}/file_index"], [0, 0, 0, 1, 1])
+    np.testing.assert_array_equal(episodes.loc[:2, f"videos/{HEAD}/from_timestamp"], 0)
+    np.testing.assert_array_equal(episodes.loc[:2, f"videos/{HEAD}/to_timestamp"], np.array(UMI_LENGTHS) / _FPS)
+    assert (robot_episodes[f"videos/{HEAD}/from_timestamp"] > 0).all()
+    for field in ("from_timestamp", "to_timestamp"):
+        column = f"videos/{HEAD}/{field}"
+        np.testing.assert_array_equal(episodes.loc[3:, column], robot_episodes[column])
+
+    assert sorted(path.relative_to(dst).as_posix() for path in (dst / "videos" / HEAD).rglob("*.mp4")) == [
+        _HEAD_FILE_0,
+        _HEAD_FILE_1,
+    ]
+    assert (dst / _HEAD_FILE_1).samefile(robot / _HEAD_FILE_0)
+    with av.open(str(dst / _HEAD_FILE_0)) as container:
+        stream = container.streams.video[0]
+        assert (stream.height, stream.width) == (_HEIGHT, _WIDTH)
+        assert (stream.base_rate, stream.codec.canonical_name) == (_FPS, "h264")
+        assert [frame.pts * frame.time_base for frame in container.decode(video=0)] == [
+            Fraction(index, _FPS) for index in range(max(UMI_LENGTHS))
+        ]
+
+    frames = pd.read_parquet(dst / _FRAMES)
+    valid = frames[merge.HEAD_VALID_KEY]
+    assert valid.dtype == np.bool_
+    np.testing.assert_array_equal(valid, [False] * sum(UMI_LENGTHS) + [True] * sum(ROBOT_LENGTHS))
+    dataset = LeRobotDataset(args.dst_repo_id, root=dst, video_backend="pyav")
+    for episode in episodes.itertuples():
+        is_robot = episode.episode_index >= len(UMI_LENGTHS)
+        start = round(episodes.loc[episode.episode_index, f"videos/{HEAD}/from_timestamp"] * _FPS)
+        for index in (episode.dataset_from_index, episode.dataset_to_index - 1):
+            sample = dataset[index]
+            assert sample[merge.HEAD_VALID_KEY].item() is is_robot
+            assert tuple(sample[HEAD].shape) == (3, _HEIGHT, _WIDTH)
+            expected_color = 30 + 12 * (start + index - episode.dataset_from_index) if is_robot else 0
+            np.testing.assert_allclose(sample[HEAD].numpy() * 255, expected_color, atol=2 if is_robot else 0)
+
+    features = json.loads((dst / _INFO).read_text())["features"]
+    assert features[HEAD] == json.loads((robot / _INFO).read_text())["features"][HEAD]
+    assert features[merge.HEAD_VALID_KEY] == {"dtype": "bool", "shape": [1], "names": None}
+    provenance = json.loads((dst / "meta/merge.json").read_text())
+    assert provenance["head_camera"] == {
+        "key": HEAD,
+        "feature_source": "robot",
+        "head_valid": {"key": merge.HEAD_VALID_KEY, "umi": False, "robot": True},
+        "black_video": {"path": _HEAD_FILE_0, "episodes": [0, 3], "frames": 5},
+    }
+    assert provenance["video_files"][HEAD] == {"umi": [], "robot": {_HEAD_FILE_0: _HEAD_FILE_1}}
+
+
+def test_both_sources_keep_head_video_and_write_all_valid(tmp_path):
+    args = _head_sources(tmp_path, umi_has_head=True)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    umi, robot = tmp_path / args.umi_repo_id, tmp_path / args.robot_repo_id
+    assert pd.read_parquet(dst / _FRAMES)[merge.HEAD_VALID_KEY].all()
+    assert (dst / _HEAD_FILE_0).samefile(umi / _HEAD_FILE_0)
+    assert (dst / _HEAD_FILE_1).samefile(robot / _HEAD_FILE_0)
+    episodes = pd.read_parquet(dst / _EPISODES)
+    for field in ("from_timestamp", "to_timestamp"):
+        column = f"videos/{HEAD}/{field}"
+        np.testing.assert_array_equal(
+            episodes[column], [*pd.read_parquet(umi / _EPISODES)[column], *pd.read_parquet(robot / _EPISODES)[column]]
+        )
+    assert (
+        json.loads((dst / _INFO).read_text())["features"][HEAD]
+        == json.loads((robot / _INFO).read_text())["features"][HEAD]
+    )
+    provenance = json.loads((dst / "meta/merge.json").read_text())
+    assert provenance["head_camera"]["black_video"] is None
+    assert provenance["head_camera"]["head_valid"]["umi"] is True
+
+
+@pytest.mark.parametrize(("width", "codec"), [(48, "libx264"), (_WIDTH, "mpeg4")])
+def test_incompatible_umi_head_video_is_rejected(tmp_path, width, codec):
+    args = _head_sources(tmp_path, umi_has_head=True, umi_head_width=width, umi_head_codec=codec)
+    with pytest.raises(SystemExit, match="incompatible head video"):
+        merge.main(args)
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("feature", "must be declared as a video feature"),
+        ("dtype", "must be declared as a video feature"),
+        ("episode column", "missing head video episode columns"),
+        ("video file", "Missing head video file"),
+        ("fps metadata", r"head video video\.fps is 30, declared 15"),
+        ("fps file", "head video fps 15 differs from dataset fps 30"),
+    ],
+)
+def test_missing_or_inconsistent_robot_head_is_rejected(tmp_path, problem, message):
+    args = _head_sources(tmp_path)
+    robot = tmp_path / args.robot_repo_id
+    info = json.loads((robot / _INFO).read_text())
+    if problem == "feature":
+        del info["features"][HEAD]
+    elif problem == "dtype":
+        info["features"][HEAD]["dtype"] = "image"
+    elif problem == "episode column":
+        episodes = pd.read_parquet(robot / _EPISODES)
+        episodes.drop(columns=f"videos/{HEAD}/from_timestamp").to_parquet(robot / _EPISODES)
+    elif problem == "video file":
+        (robot / _HEAD_FILE_0).unlink()
+    elif problem == "fps metadata":
+        info["features"][HEAD]["info"]["video.fps"] = 15
+    elif problem == "fps file":
+        import av
+
+        _encode_test_video(av, robot / _HEAD_FILE_0, width=_WIDTH, length=10, codec="libx264", fps=15)
+    (robot / _INFO).write_text(json.dumps(info))
+    with pytest.raises(SystemExit, match=message):
+        merge.main(args)
+
+
+@pytest.mark.parametrize("repo_id", ["Xense/umi", "Xense/robot"])
+def test_head_merge_rejects_existing_head_valid(tmp_path, repo_id):
+    args = _head_sources(tmp_path)
+    path = tmp_path / repo_id / _FRAMES
+    pd.read_parquet(path).assign(**{merge.HEAD_VALID_KEY: True}).to_parquet(path)
+    with pytest.raises(SystemExit, match="nested head merges are unsupported"):
+        merge.main(args)
+
+
+def test_black_head_video_requires_frame_aligned_umi_timestamps(tmp_path):
+    args = _head_sources(tmp_path)
+    path = tmp_path / args.umi_repo_id / _FRAMES
+    frames = pd.read_parquet(path)
+    frames.loc[1, "timestamp"] += np.float32(0.001)
+    frames.to_parquet(path)
+    with pytest.raises(SystemExit, match="shared black head video requires timestamp"):
+        merge.main(args)
+
+
+def test_failed_black_head_encoding_keeps_the_destination(tmp_path, monkeypatch):
+    import av
+
+    args = _head_sources(tmp_path)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    runs = []
+    open_video = av.open
+
+    def fail_encode(file, mode="r", *args, **kwargs):
+        if mode == "w":
+            runs.append(file)
+            with open(file, "wb") as partial_video:
+                partial_video.write(b"partial mp4")
+            raise OSError("encoder failure")
+        return open_video(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(av, "open", fail_encode)
+    with pytest.raises(SystemExit, match=r"Could not encode and verify black head video.*encoder failure"):
+        merge.main(args)
+    assert len(runs) == 1
+    assert (dst / _INFO).is_file()
+    with open_video(str(dst / _HEAD_FILE_0)) as container:
+        assert len(list(container.decode(video=0))) == max(UMI_LENGTHS)
+    assert (dst / _HEAD_FILE_1).samefile(tmp_path / args.robot_repo_id / _HEAD_FILE_0)
+    assert not list(dst.parent.glob(".dst-*"))

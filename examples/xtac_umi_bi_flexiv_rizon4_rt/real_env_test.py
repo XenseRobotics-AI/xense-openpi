@@ -9,6 +9,8 @@ order is pinned against the policy module's own slice constants.
 
 from __future__ import annotations
 
+from unittest import mock
+
 import numpy as np
 import pytest
 
@@ -16,6 +18,7 @@ from openpi.policies import xtac_umi_policy
 
 pytest.importorskip("lerobot", reason="robot client deps not installed")
 
+from examples.bi_flexiv_rizon4_rt import recipe
 from examples.xtac_umi_bi_flexiv_rizon4_rt import real_env
 
 # The recording rig's feature order, per side in turn — see
@@ -99,3 +102,100 @@ def test_build_action_dict_clips_only_the_grippers():
 def test_build_action_dict_rejects_wrong_shape():
     with pytest.raises(ValueError, match="Expected a 20D action"):
         real_env.XtacUmiBiFlexivRizon4RTRealEnv.build_action_dict(np.zeros(18))
+
+
+@pytest.fixture
+def bench_config():
+    return recipe.load_robot_config("forward-04", enable_tactile=False)
+
+
+@pytest.mark.parametrize(
+    ("use_head_camera", "discover_wrists"),
+    [(False, True), (True, True), (True, False)],
+    ids=["wrist-only", "head-with-autodiscovery", "head-with-explicit-wrists"],
+)
+def test_camera_selection_during_construction_and_observation(
+    monkeypatch, *, use_head_camera, discover_wrists
+):
+    bench_config = recipe.load_robot_config("forward-04", enable_tactile=False, auto_discover_cameras=discover_wrists)
+    wrist_names = {"left_wrist", "right_wrist"}
+    if not discover_wrists:
+        bench_config.cameras.update(dict.fromkeys(wrist_names, bench_config.cameras["head"]))
+    original_cameras = bench_config.cameras.copy()
+    head_names = {"head"} if use_head_camera else set()
+    robot = mock.Mock()
+
+    def build_robot(config):
+        assert set(config.cameras) == head_names | (set() if discover_wrists else wrist_names)
+        if config._taccap_autodiscover:
+            config.cameras.update(dict.fromkeys(wrist_names, object()))
+        robot.cameras = config.cameras.copy()
+        return robot
+
+    monkeypatch.setattr(real_env, "make_robot_from_config", build_robot)
+    frame = np.zeros((2, 4, 3), dtype=np.uint8)
+    robot.get_observation.return_value = {
+        **dict.fromkeys(real_env.STATE_KEYS, 0.0),
+        **dict.fromkeys((*wrist_names, "head", "head_depth"), frame),
+    }
+
+    environment = real_env.XtacUmiBiFlexivRizon4RTRealEnv(bench_config, use_head_camera=use_head_camera)
+
+    assert bench_config.cameras == original_cameras
+    assert set(robot.cameras) == wrist_names | head_names
+    assert set(environment.get_observation()["images"]) == wrist_names | head_names
+    robot.connect.assert_called_once_with(calibrate=False, go_to_start=bench_config.go_to_start)
+
+
+def test_head_enabled_requires_head_in_recipe(monkeypatch, bench_config):
+    bench_config.cameras.clear()
+    build_robot = mock.Mock()
+    monkeypatch.setattr(real_env, "make_robot_from_config", build_robot)
+
+    with pytest.raises(ValueError, match=r"robot recipe.*'head'"):
+        real_env.XtacUmiBiFlexivRizon4RTRealEnv(bench_config, use_head_camera=True)
+
+    build_robot.assert_not_called()
+
+
+@pytest.mark.parametrize("use_head_camera", [False, True])
+def test_extra_recipe_camera_is_rejected_before_construction(monkeypatch, bench_config, *, use_head_camera):
+    bench_config.cameras["side"] = bench_config.cameras["head"]
+    build_robot = mock.Mock()
+    monkeypatch.setattr(real_env, "make_robot_from_config", build_robot)
+
+    with pytest.raises(RuntimeError, match=r"robot recipe.*side"):
+        real_env.XtacUmiBiFlexivRizon4RTRealEnv(bench_config, use_head_camera=use_head_camera)
+
+    build_robot.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("use_head_camera", "actual_cameras"),
+    [(False, ("left_wrist", "right_wrist", "side")), (True, ("left_wrist", "head"))],
+)
+def test_final_camera_set_is_checked_before_connect(monkeypatch, bench_config, use_head_camera, actual_cameras):
+    robot = mock.Mock(cameras=dict.fromkeys(actual_cameras))
+    monkeypatch.setattr(real_env, "make_robot_from_config", mock.Mock(return_value=robot))
+
+    with pytest.raises(RuntimeError, match=r"Expected robot cameras .* after construction") as error:
+        real_env.XtacUmiBiFlexivRizon4RTRealEnv(bench_config, use_head_camera=use_head_camera)
+
+    assert repr(tuple(sorted(actual_cameras))) in str(error.value)
+    robot.connect.assert_not_called()
+
+
+def test_missing_head_frame_reports_available_wrist_frames(monkeypatch, bench_config):
+    robot = mock.Mock(cameras=dict.fromkeys(("left_wrist", "right_wrist", "head")))
+    monkeypatch.setattr(real_env, "make_robot_from_config", mock.Mock(return_value=robot))
+    robot.get_observation.return_value = {
+        **dict.fromkeys(real_env.STATE_KEYS, 0.0),
+        **dict.fromkeys(("left_wrist", "right_wrist"), np.zeros((2, 4, 3), dtype=np.uint8)),
+        "head": None,
+    }
+    environment = real_env.XtacUmiBiFlexivRizon4RTRealEnv(bench_config, setup_robot=False, use_head_camera=True)
+
+    with pytest.raises(
+        RuntimeError, match=r"Missing camera frames.*head.*Received frames from.*left_wrist.*right_wrist"
+    ):
+        environment.get_observation()

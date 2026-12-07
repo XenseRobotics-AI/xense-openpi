@@ -21,13 +21,9 @@ from xense_client.runtime import environment as _environment
 
 from examples.xtac_umi_bi_flexiv_rizon4_rt.real_env import STATE_KEYS
 from examples.xtac_umi_bi_flexiv_rizon4_rt.real_env import XtacUmiBiFlexivRizon4RTRealEnv
+from examples.xtac_umi_bi_flexiv_rizon4_rt.real_env import required_camera_names
 
 logger = get_logger("XtacUmiBiFlexivRizon4RTEnv")
-
-# Policy-facing camera names. XTac-UMI data has no third-person view, so only the
-# two wrist cameras are connected and sent; the model's base_0_rgb slot is filled
-# with a black image and masked out server-side (see xtac_umi_policy.XtacUmiInputs).
-_WRIST_CAMERAS = ("left_wrist", "right_wrist")
 
 
 class XtacUmiBiFlexivRizon4RTEnvironment(_environment.Environment):
@@ -40,7 +36,7 @@ class XtacUmiBiFlexivRizon4RTEnvironment(_environment.Environment):
     Camera name mapping (real -> policy):
         left_wrist  -> left_wrist
         right_wrist -> right_wrist
-        (no head camera; XTac-UMI checkpoints mask the base_0_rgb slot out)
+        head        -> head (when enabled)
     """
 
     def __init__(
@@ -50,8 +46,12 @@ class XtacUmiBiFlexivRizon4RTEnvironment(_environment.Environment):
         render_height: int = 224,
         render_width: int = 224,
         setup_robot: bool = True,
+        use_head_camera: bool = False,
     ) -> None:
-        self._env = XtacUmiBiFlexivRizon4RTRealEnv(robot_config, setup_robot=setup_robot)
+        self._env = XtacUmiBiFlexivRizon4RTRealEnv(
+            robot_config, setup_robot=setup_robot, use_head_camera=use_head_camera
+        )
+        self._camera_names = required_camera_names(use_head_camera=use_head_camera)
         self._render_height = render_height
         self._render_width = render_width
 
@@ -66,15 +66,16 @@ class XtacUmiBiFlexivRizon4RTEnvironment(_environment.Environment):
     @override
     def get_observation(self) -> dict:
         raw_obs = self._env.get_observation()
+        raw_images = raw_obs["images"]
         images = {}
-        for camera in _WRIST_CAMERAS:
-            # Unlike bi_flexiv_rizon4_rt (which silently skips a missing camera),
-            # this is fatal: the checkpoint was trained on exactly these two views,
-            # so running without one feeds the policy a silently wrong observation.
-            if camera not in raw_obs["images"]:
-                raise RuntimeError(f"Required camera {camera!r} is missing; got {tuple(raw_obs['images'])}")
+        for camera in self._camera_names:
+            frame = raw_images.get(camera)
+            if frame is None:
+                raise RuntimeError(
+                    f"Required camera frame {camera!r} is missing. Received camera keys {tuple(raw_images)}."
+                )
             resized = image_tools.resize_with_pad(
-                np.expand_dims(raw_obs["images"][camera], axis=0), self._render_height, self._render_width
+                np.expand_dims(frame, axis=0), self._render_height, self._render_width
             )[0]
             # (H, W, C) -> (C, H, W) for OpenPI policy input.
             images[camera] = einops.rearrange(resized, "h w c -> c h w")

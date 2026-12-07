@@ -120,17 +120,18 @@ data:
   # Example: pi05_base_tron2rt_pnp_0918.yaml
 
   # ---- LeRobotXtacUmiDataConfig-specific (uncomment when used) ----
-  # head_camera_key: observation.images.head_left  # with use_head_camera: true
+  # head_camera_key: observation.images.head  # video feature in the selected dataset when head is enabled
+  # head_valid_key: observation.head_valid    # for mixed UMI/robot data, 0 masks UMI head frames, 1 keeps robot frames
   # Handheld bi_taccap_gripper rig. 20D state/action in the rig's own per-side-
   # grouped order: [left_tcp(0-8), left_gripper(9), right_tcp(10-18), right_gripper(19)]
   # -- note this is NOT the LeRobotBiFlexivDataConfig order.
   # use_delta_cartesian_actions: true  # absolute TCP state; delta-encode TCP dims 0-8 & 10-18, keep grippers
   #                                    # (9, 19) absolute. Needs a dataset re-based with
   #                                    # examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py
-  # use_head_camera: false             # true = head fills base_0_rgb (mask on); false = base black + masked out
+  # use_head_camera: false             # enable valid head frames in base_0_rgb. Masked slots contain a black image.
   # default_prompt: "..."
   # action_sequence_keys: [action]
-  # repack_transforms is built from use_head_camera and cannot be overridden here.
+  # repack_transforms is built from use_head_camera, head_camera_key and head_valid_key.
 
   # ---- LeRobotDobotNova5DataConfig-specific (uncomment when used) ----
   # Single right-arm Dobot Nova5 DH. 10D state/action order:

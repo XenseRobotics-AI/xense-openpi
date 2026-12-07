@@ -1,8 +1,12 @@
+from types import SimpleNamespace
+
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+import pytest
 
 import openpi.models.gemma as _gemma
+import openpi.models.model as _model
 import openpi.models.pi0 as _pi0
 import openpi.models.pi0_config as _pi0_config
 
@@ -27,6 +31,36 @@ def test_encode_image_views_as_batch_matches_separate_calls():
     assert actual.keys() == expected.keys()
     for name in images:
         assert jnp.array_equal(actual[name], expected[name])
+
+
+@pytest.mark.parametrize("batch_image_views", [False, True])
+def test_embed_prefix_masks_head_per_sample(batch_image_views):
+    encoder = _FakeImageEncoder()
+
+    def encode_two_tokens(images, *, train):
+        tokens, _ = encoder(images, train=train)
+        return jnp.repeat(tokens, 2, axis=1), None
+
+    model = SimpleNamespace(_batch_image_views=batch_image_views, PaliGemma=SimpleNamespace(img=encode_two_tokens))
+    wrists_valid = jnp.array([True, True])
+    observation = _model.Observation(
+        images={key: jnp.ones((2, 4, 4, 3)) for key in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")},
+        image_masks={
+            "base_0_rgb": jnp.array([False, True]),
+            "left_wrist_0_rgb": wrists_valid,
+            "right_wrist_0_rgb": wrists_valid,
+        },
+        state=jnp.zeros((2, 20)),
+    )
+
+    _, prefix_mask, ar_mask = _pi0.Pi0.embed_prefix(model, observation)
+    assert jnp.array_equal(prefix_mask, jnp.array([[False, False, True, True, True, True], [True] * 6]))
+
+    attention = _pi0.make_attn_mask(prefix_mask, ar_mask)
+    assert not attention[0, :2, :].any()
+    assert not attention[0, :, :2].any()
+    assert attention[0, 2:, 2:].all()
+    assert attention[1].all()
 
 
 def _get_frozen_state(config: _pi0_config.Pi0Config) -> nnx.State:

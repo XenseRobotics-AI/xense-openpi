@@ -2,7 +2,8 @@
 
 Serves a checkpoint trained on handheld XTac-UMI data (`bi_taccap_gripper`, see
 the `xense-taccap-lerobot` repo) on a dual Flexiv Rizon4 RT with taccap grippers.
-Only the two wrist cameras are connected; the head camera is never sent.
+The client uses both wrist cameras by default. It can also stream the bench's
+head camera for checkpoints trained with head input.
 
 ## Dim order
 
@@ -48,15 +49,20 @@ the head pose and TCP velocities and convert the hand poses into the robot frame
 ## Start the policy server
 
 ```bash
-python scripts/serve_policy.py policy:checkpoint \
-    --policy.config=pi05_base_xtac_umi_g1_clean_plates_fwd04_rebased_1014_h100 \
-    --policy.dir=<checkpoint_dir> \
-    --port=8000
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100 \
+    --policy.dir=/path/to/checkpoint
 ```
 
-The checkpoint must have been trained on re-based data with the current XTac-UMI
-conventions: `base_0_rgb` black and masked out, left wrist in the left slot, right
-wrist in the right slot, 20D per-side-grouped state/action.
+The checkpoint must have been trained on re-based data with the 20D
+per-side-grouped state/action layout. Both wrist cameras feed their respective
+model slots. With head input off, `base_0_rgb` is black and masked out.
+
+Match `data.use_head_camera` in the training YAML, the configuration selected by
+`--policy.config` at serve time, and the client setting. Use the original training
+YAML to serve the checkpoint. The server checks the recorded training setting in
+`assets/xtac_umi_head_camera.json` when the checkpoint contains that file. For
+older checkpoints without it, the server logs a warning and uses the serve YAML.
 
 ## Run the client
 
@@ -78,9 +84,16 @@ python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
 
 `--args.robot-recipe` reuses `examples/bi_flexiv_rizon4_rt/recipes/` so benches
 are defined once for the repo; `forward-04` is the taccap-gripper bench. A path
-to any recipe YAML works too. The head camera the recipe pins is dropped at
-construction, and `use_force` / `gripper.enable_tactile` are forced off — the
-checkpoint consumes the 20D pose/gripper space only.
+to any recipe YAML works too. The client disables `use_force` and
+`gripper.enable_tactile` for the 20D pose/gripper layout.
+
+For a checkpoint trained and served with head input enabled, add
+`--args.use-head-camera` to the client command above or set
+`use_head_camera: true` in the client run YAML. The robot recipe must declare
+`robot.cameras.head`. The client compares its setting with the server metadata
+before constructing the robot environment. If the server omits the setting,
+the default wrist-only client logs a warning and continues. Head-enabled clients
+require a server that advertises the setting.
 
 Dry-run suppresses policy actions, but the robot still connects and the episode
 reset can move it to the configured start pose. Add `--args.no-go-to-start` when

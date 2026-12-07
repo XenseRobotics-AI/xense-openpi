@@ -16,8 +16,9 @@ per-side-grouped from the driver's named keys — so nothing regroups dims anywh
 
 --args.robot-recipe picks the bench, reusing
 ``examples/bi_flexiv_rizon4_rt/recipes/``; ``forward-04`` is the taccap-gripper
-bench. The head camera a recipe pins is dropped: XTac-UMI checkpoints mask the
-base_0_rgb slot out.
+bench. By default the client uses both wrist cameras. Pass --args.use-head-camera
+to connect the head camera from the recipe for a checkpoint trained and served
+with head input enabled.
 
 This is a reduced variant of examples/bi_flexiv_rizon4_rt/main.py: no recording,
 no Pico4 intervention, no decoupled runtime — just the synchronous Runtime with
@@ -29,7 +30,7 @@ override the file. See runs/README.md.
 
 Example::
 
-    # forward-04 rebased checkpoint：只打印策略动作，按 Ctrl+C 结束
+    # 用 forward-04 rebased checkpoint 打印策略动作。按 Ctrl+C 结束。
     python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
         --args.robot-recipe forward-04 \\
         --args.host 192.168.204.87 \\
@@ -37,10 +38,10 @@ Example::
         --args.runtime-hz 30 \\
         --args.dry-run
 
-    # --args.robot-recipe：选择 forward-04 台位的机器人、起始关节和夹爪配置。
-    # --args.host / --args.port：策略服务器的 IP 和 WebSocket 端口。
-    # --args.runtime-hz：控制循环最高频率为 30 Hz，与训练数据帧率一致。
-    # --args.dry-run：只打印策略动作；连接、reset 和退出回 home 仍可能移动机器人。
+    # --args.robot-recipe 选择 forward-04 台位的机器人、起始关节和夹爪配置。
+    # --args.host 和 --args.port 指定策略服务器的 IP 和 WebSocket 端口。
+    # --args.runtime-hz 将控制循环最高频率设为与训练数据帧率一致的 30 Hz。
+    # --args.dry-run 只打印策略动作。连接、reset 和退出回 home 仍可能移动机器人。
 
     # A run file — everything preset
     python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run dry-run
@@ -52,6 +53,7 @@ Example::
         --args.runtime-hz 30 --args.rtc-enabled --args.dry-run
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import pathlib
 import signal
@@ -155,9 +157,10 @@ class Args:
     interpolate_cmds: bool = True
     log_level: str = "INFO"
 
-    # Image rendering
+    # Image inputs and rendering
     render_height: int = 224
     render_width: int = 224
+    use_head_camera: bool = False
 
     # Runtime settings
     runtime_hz: float = _TRAINING_HZ
@@ -175,6 +178,23 @@ class Args:
     execution_horizon: int = 50
     blend_steps: int = 0
     default_delay: int = 4
+
+
+def _check_server_head_camera(metadata: Mapping[str, object], *, use_head_camera: bool) -> None:
+    server_use_head_camera = metadata.get("xtac_umi_use_head_camera")
+    if isinstance(server_use_head_camera, bool):
+        if server_use_head_camera != use_head_camera:
+            raise SystemExit(
+                f"The serve YAML (use_head_camera={server_use_head_camera}) and client "
+                f"(use_head_camera={use_head_camera}) disagree. Use the same setting on both."
+            )
+    elif use_head_camera:
+        raise SystemExit(
+            "The server did not advertise a boolean xtac_umi_use_head_camera setting. "
+            "Restart serve with a matching training YAML and a server version that advertises the setting."
+        )
+    else:
+        logger.warning("Cannot verify use_head_camera because the server did not advertise a boolean setting.")
 
 
 def main(args: Args) -> None:
@@ -209,15 +229,20 @@ def main(args: Args) -> None:
     )
 
     websocket_policy = _websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)
-    logger.info(f"Server metadata: {websocket_policy.get_server_metadata()}")
+    metadata = websocket_policy.get_server_metadata()
+    logger.info(f"Server metadata: {metadata}")
+    _check_server_head_camera(metadata, use_head_camera=args.use_head_camera)
     # Everything on both sides of this adapter is in the Flexiv gripper frame.
-    converted_policy = XtacUmiPolicyAdapter(websocket_policy, prompt=args.prompt)
+    converted_policy = XtacUmiPolicyAdapter(
+        websocket_policy, prompt=args.prompt, use_head_camera=args.use_head_camera
+    )
 
     base_environment = XtacUmiBiFlexivRizon4RTEnvironment(
         robot_config,
         render_height=args.render_height,
         render_width=args.render_width,
         setup_robot=True,
+        use_head_camera=args.use_head_camera,
     )
     environment: _environment.Environment
     if args.dry_run:

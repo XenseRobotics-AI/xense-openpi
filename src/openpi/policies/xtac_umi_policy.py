@@ -33,6 +33,7 @@ from typing import ClassVar
 
 import einops
 import numpy as np
+import torch
 
 from openpi import transforms
 
@@ -90,7 +91,10 @@ class XtacUmiInputs(transforms.DataTransformFn):
 
     Expected inputs:
     - ``images``: dict[name, img], each ``[channel, height, width]``. Both wrist
-      cameras are required; ``head`` is required only when ``use_head_camera``.
+      cameras are required. ``head`` is required when ``use_head_camera`` is
+      enabled and the sample's ``head_valid`` is true or absent.
+    - ``head_valid``: optional bool or numeric 0/1 scalar. A false value masks
+      the head view for this sample, even if a placeholder image was supplied.
     - ``state``: ``[20]`` in the re-based per-side-grouped layout described in the module
       docstring.
     - ``actions``: ``[action_horizon, 20]`` (training only).
@@ -106,13 +110,10 @@ class XtacUmiInputs(transforms.DataTransformFn):
     # Accepted for client compatibility; consumed only when use_head_camera is True.
     OPTIONAL_CAMERAS: ClassVar[tuple[str, ...]] = ("head",)
 
-    # True: `head` is required and fills base_0_rgb with image_mask=True.
-    # False (default): base_0_rgb is a black image with image_mask=False.
+    # Enable the head view for samples with a valid head frame.
     use_head_camera: bool = False
 
     def __call__(self, data: dict) -> dict:
-        data = _decode_xtac_umi(data)
-
         in_images = data["images"]
         unexpected = set(in_images) - set(self.EXPECTED_CAMERAS) - set(self.OPTIONAL_CAMERAS)
         if unexpected:
@@ -122,17 +123,17 @@ class XtacUmiInputs(transforms.DataTransformFn):
         if missing:
             raise ValueError(f"Missing required wrist cameras {tuple(sorted(missing))}; got {tuple(in_images)}")
 
-        left_wrist = in_images["left_wrist"]
-        right_wrist = in_images["right_wrist"]
+        head_valid = self.use_head_camera and _parse_head_valid(data.get("head_valid", True))
+        left_wrist = _decode_image(in_images["left_wrist"])
+        right_wrist = _decode_image(in_images["right_wrist"])
 
-        if self.use_head_camera:
-            if "head" not in in_images:
+        if head_valid:
+            head = in_images.get("head")
+            if head is None:
                 raise ValueError(f"use_head_camera=True but no 'head' image; got {tuple(in_images)}")
-            base_image = in_images["head"]
-            base_mask = np.True_
+            base_image = _decode_image(head)
         else:
             base_image = np.zeros_like(left_wrist)
-            base_mask = np.False_
 
         inputs = {
             "image": {
@@ -141,11 +142,11 @@ class XtacUmiInputs(transforms.DataTransformFn):
                 "right_wrist_0_rgb": right_wrist,
             },
             "image_mask": {
-                "base_0_rgb": base_mask,
+                "base_0_rgb": np.bool_(head_valid),
                 "left_wrist_0_rgb": np.True_,
                 "right_wrist_0_rgb": np.True_,
             },
-            "state": data["state"],
+            "state": np.asarray(data["state"]),
         }
 
         # Actions are only present during training.
@@ -170,17 +171,18 @@ class XtacUmiOutputs(transforms.DataTransformFn):
         return {"actions": np.asarray(data["actions"][:, :STATE_DIM])}
 
 
-def _decode_xtac_umi(data: dict) -> dict:
+def _decode_image(img) -> np.ndarray:
     """Normalize image dtype/layout: float [0,1] -> uint8, and CHW -> HWC."""
+    img = np.asarray(img)
+    if np.issubdtype(img.dtype, np.floating):
+        img = (255 * img).astype(np.uint8)
+    return einops.rearrange(img, "c h w -> h w c")
 
-    def convert_image(img):
-        img = np.asarray(img)
-        if np.issubdtype(img.dtype, np.floating):
-            img = (255 * img).astype(np.uint8)
-        return einops.rearrange(img, "c h w -> h w c")
 
-    return {
-        **data,
-        "state": np.asarray(data["state"]),
-        "images": {name: convert_image(img) for name, img in data["images"].items()},
-    }
+def _parse_head_valid(value) -> bool:
+    # LeRobot returns primitive Parquet values as zero-dimensional Torch tensors.
+    if isinstance(value, torch.Tensor) and value.ndim == 0:
+        value = value.item()
+    if not np.isscalar(value) or np.asarray(value).dtype.kind not in "buif" or value not in (0, 1):
+        raise ValueError(f"head_valid must be a bool or a numeric scalar equal to 0 or 1; got {value!r}")
+    return bool(value)

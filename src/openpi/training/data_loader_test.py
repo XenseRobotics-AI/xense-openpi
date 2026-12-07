@@ -219,6 +219,91 @@ def test_resolve_decode_video_keys_rejects_repack_that_needs_tactile():
         _data_loader._resolve_decode_video_keys(data_config, _XENSE_VIDEO_KEYS)
 
 
+_HEAD_VIDEO_KEY = "observation.images.head"
+_HEAD_VALID_KEY = "observation.head_valid"
+
+
+@pytest.fixture
+def xtac_head_data_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
+    factory = _config.LeRobotXtacUmiDataConfig(use_head_camera=True, head_valid_key=_HEAD_VALID_KEY)
+    return factory.create(tmp_path, pi0_config.Pi0Config())
+
+
+@pytest.mark.parametrize("dtype", ["bool", "int64", "float32"])
+def test_validate_required_head_features_accepts_mixed_schema(tmp_path, xtac_head_data_config, dtype):
+    metadata = SimpleNamespace(
+        repo_id="example/mixed",
+        root=tmp_path,
+        features={
+            _HEAD_VIDEO_KEY: {"dtype": "video", "shape": (480, 640, 3)},
+            _HEAD_VALID_KEY: {"dtype": dtype, "shape": (1,)},
+        },
+    )
+
+    _data_loader._validate_required_features(metadata, xtac_head_data_config)
+    repack = xtac_head_data_config.repack_transforms.inputs[0].structure
+    assert repack["images"]["head"] == _HEAD_VIDEO_KEY
+    assert repack["head_valid"] == _HEAD_VALID_KEY
+    assert _data_loader._resolve_decode_video_keys(xtac_head_data_config, _XENSE_VIDEO_KEYS) == {
+        _HEAD_VIDEO_KEY,
+        "observation.images.left_wrist",
+        "observation.images.right_wrist",
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "declaration", "expected_type"),
+    [
+        (_HEAD_VIDEO_KEY, None, "video feature"),
+        (_HEAD_VIDEO_KEY, {"dtype": "image", "shape": (3, 2, 2)}, "video feature"),
+        (_HEAD_VALID_KEY, None, "scalar feature"),
+        (_HEAD_VALID_KEY, {"dtype": "video", "shape": (3, 2, 2)}, "scalar feature"),
+        (_HEAD_VALID_KEY, {"dtype": "string", "shape": (1,)}, "scalar feature"),
+        (_HEAD_VALID_KEY, {"dtype": "bool", "shape": (2,)}, "scalar feature"),
+    ],
+)
+def test_validate_required_head_features_rejects_wrong_schema(
+    tmp_path, xtac_head_data_config, key, declaration, expected_type
+):
+    features = {
+        _HEAD_VIDEO_KEY: {"dtype": "video", "shape": (480, 640, 3)},
+        _HEAD_VALID_KEY: {"dtype": "bool", "shape": (1,)},
+    }
+    if declaration is None:
+        del features[key]
+    else:
+        features[key] = declaration
+    metadata = SimpleNamespace(repo_id="example/mixed", root=tmp_path, features=features)
+
+    with pytest.raises(ValueError, match=re.escape(key)) as error:
+        _data_loader._validate_required_features(metadata, xtac_head_data_config)
+
+    message = str(error.value)
+    for fragment in (metadata.repo_id, str(tmp_path), expected_type, "re-based/merged", "use_head_camera: false"):
+        assert fragment in message
+
+
+def test_validate_required_features_skips_configs_without_requirements():
+    _data_loader._validate_required_features(SimpleNamespace(), _config.DataConfig())
+
+
+def test_create_torch_dataset_checks_schema_before_building_dataset(tmp_path, monkeypatch, xtac_head_data_config):
+    repo_id = "example/wrist-only"
+    data_config = dataclasses.replace(xtac_head_data_config, repo_id=repo_id, dataset_root=str(tmp_path))
+    metadata = SimpleNamespace(repo_id=repo_id, root=tmp_path, features={})
+    read_metadata = unittest.mock.Mock(return_value=metadata)
+    build_dataset = unittest.mock.Mock()
+    monkeypatch.setattr(lerobot_dataset, "LeRobotDatasetMetadata", read_metadata)
+    monkeypatch.setattr(_data_loader, "SelectiveVideoLeRobotDataset", build_dataset)
+
+    with pytest.raises(ValueError, match=re.escape(_HEAD_VIDEO_KEY)):
+        _data_loader.create_torch_dataset(data_config, 50, pi0_config.Pi0Config())
+
+    read_metadata.assert_called_once_with(repo_id, root=tmp_path)
+    build_dataset.assert_not_called()
+
+
 def test_selective_video_dataset_filters_query_timestamps():
     dataset_class = _data_loader.SelectiveVideoDatasetReader or _data_loader.SelectiveVideoLeRobotDataset
     base_class = _data_loader.DatasetReader or lerobot_dataset.LeRobotDataset
