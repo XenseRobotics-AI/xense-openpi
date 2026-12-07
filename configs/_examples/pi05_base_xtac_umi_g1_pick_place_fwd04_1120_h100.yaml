@@ -5,7 +5,7 @@
 #       --src-repo-id Xense/xtac-umi-g1-pick-place-261119 \
 #       --dst-repo-id Xense/xtac-umi-g1-pick-place-261119-fwd04 \
 #       --left-home  1.091146  0.022579 -0.217388 0.177119 -0.390323 0.718442 -0.547831 \
-#       --right-home 1.113798 -0.050039 -0.216088 0.306165  0.299568 0.760697  0.487711 \
+#       --right-home 1.092543 -0.022264 -0.219067 0.177131  0.389845 0.717367  0.549573 \
 #       --no-yaw-from-head
 # The homes are the Flexiv tcp_pose of each arm at the forward-04 recipe's start joints.
 # Same model/training settings as pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_1120_h100,
