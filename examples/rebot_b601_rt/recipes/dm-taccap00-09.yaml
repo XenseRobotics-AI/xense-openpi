@@ -1,0 +1,68 @@
+# Platform 09: single right arm, copied from the lerobot-xense recording recipe.
+# Uses the SDK bundled DM_TacCap00 URDF and matching joint-offset file.
+# Preserve this model, TCP frame, gains, reset pose and raw wrist image for the checkpoint.
+robot:
+  type: rebot_b601_rt
+  id: rebot_dm_taccap00_09
+  motor_family: dm
+  end_frame: taccap_eef_link
+  channel: auto:first
+  dm_serial_baud: 921600
+  reset_position_rad: [0, -0.8, -0.8, 0.5, 0, 0]
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: '249322063436'
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+  reset_on_exit: true
+  control_mode: mit
+  motor_configs:
+  - kp: 120.0
+    kd: 5.0
+  - kp: 120.0
+    kd: 5.0
+  - kp: 120.0
+    kd: 5.0
+  - kp: 18.0
+    kd: 2.0
+  - kp: 18.0
+    kd: 2.0
+  - kp: 18.0
+    kd: 2.0
+  - {}
+  interpolate_cartesian_targets: true
+  coordinate_cartesian_speed: true
+  max_cartesian_linear_speed: 1.0
+  max_cartesian_angular_speed: 6.28
+  mit_velocity_feedforward: false
+  max_joint_speeds: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5]
+  trace_joint_tracking: false
+  trace_joint_tracking_hz: 2.0
+  gravity_compensation_scale: 1.0
+  gravity_torque_limits_nm: [1.0, 22.0, 12.0, 4.0, 2.0, 1.0]
+  gravity_slew_rate_nm_s: 5.0
+  gravity_vector: [0.0, 0.0, -9.80665]
+  gravity_use_joint_offsets: true
+  reset_joint_speed: 0.5
+  reset_tolerance_rad: 0.06
+  exit_reset_tolerance_rad: 0.03
+  has_gripper: false
+  gripper:
+    type: taccap_follower
+    side: right
+    controller: force_position
+    motor_stream_hz: 100
+    print_status: false
+    status_print_hz: 5.0
+    close_speed_radps: 3.0
+    status_timeout_ms: 350
+    auto_discover_cameras: true
+    enable_tactile: false
+    undistort_wrist: false
+    require_calibrated: true
+    init_open: true
+  use_joint_observation: false
