@@ -1,6 +1,7 @@
 # Full fine-tune on 8xH100 of rebased G1 pick-place UMI data and 11 real forward-04 episodes.
 # Use the rebase command in pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_1120_h100.yaml,
-# then merge the datasets with the real robot's head video and a per-frame validity mask.
+# which anchors UMI data to the forward-04 start TCPs of left Rizon4-063774 and right
+# Rizon4R-062090. Then merge the datasets with the real robot's head video and validity mask.
 #   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.merge_robot_dataset \
 #       --umi-repo-id Xense/xtac-umi-g1-pick-place-261119-fwd04 \
 #       --robot-repo-id Xense/pick-place-1119 \

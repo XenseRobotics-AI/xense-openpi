@@ -141,6 +141,14 @@ data:
   # default_prompt: "..."
   # action_sequence_keys: [action]
 
+  # ---- LeRobotRebotB601DataConfig-specific (uncomment when used) ----
+  # Single-arm Rebot B601 RT. Same 10D layout and delta mask as Dobot Nova5.
+  # Default cameras are observation.images.head and observation.images.left_wrist;
+  # the wrist image fills right_wrist_0_rgb and the left-wrist slot is masked.
+  # use_delta_cartesian_actions: true
+  # default_prompt: "..."
+  # action_sequence_keys: [action]
+
   # ---- LeRobotAlohaDataConfig-specific (uncomment when used) ----
   # use_delta_joint_actions: true       # delta-encode joints, keep grippers absolute
   # default_prompt: "..."

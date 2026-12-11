@@ -714,6 +714,46 @@ class LeRobotDobotNova5DataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotRebotB601DataConfig(LeRobotDobotNova5DataConfig):
+    """Single-arm Rebot B601 RT Cartesian recordings with one gripper.
+
+    State/action layout is the same 10D Cartesian order as Dobot Nova5: TCP
+    position and 6D rotation (0:9), followed by gripper position (9). Reuse its
+    single-arm image transforms, delta mask, and 10D output trimming. The wrist
+    image occupies the model's right-wrist slot, matching the single-arm Rebot
+    deployment example; the left-wrist slot is masked.
+
+    Xense/grass_lift_1208 names its wrist stream ``observation.images.left_wrist``.
+    Override repack_transforms for recordings that use a different camera key.
+    """
+
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "head": "observation.images.head",
+                            "wrist": "observation.images.left_wrist",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        return dataclasses.replace(
+            super().create(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class LeRobotXtacUmiDataConfig(DataConfigFactory):
     """
     Data config for XTac-UMI bimanual datasets in LeRobot format (TacVerse/taccap-g1-*).

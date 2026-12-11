@@ -4,10 +4,13 @@
 #   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \
 #       --src-repo-id Xense/xtac-umi-g1-pick-place-261119 \
 #       --dst-repo-id Xense/xtac-umi-g1-pick-place-261119-fwd04 \
-#       --left-home  1.091146  0.022579 -0.217388 0.177119 -0.390323 0.718442 -0.547831 \
-#       --right-home 1.092543 -0.022264 -0.219067 0.177131  0.389845 0.717367  0.549573 \
+#       --left-home 1.0911461115 0.0225778054 -0.2173879445 \
+#         0.1771182418 -0.3903220892 0.7184417844 -0.5478312969 \
+#       --right-home 1.0911401510 -0.0226341113 -0.2174329311 \
+#         0.1767985225 0.3901600540 0.7184878588 0.5479896069 \
 #       --no-yaw-from-head
-# The homes are the Flexiv tcp_pose of each arm at the forward-04 recipe's start joints.
+# The homes are the forward-04 start tcp_pose values for left Rizon4-063774 and
+# right Rizon4R-062090: position in metres, quaternion in [qw, qx, qy, qz] order.
 # Then the real-robot recording is regrouped per side and appended:
 #   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.merge_robot_dataset \
 #       --umi-repo-id Xense/xtac-umi-g1-pick-place-261119-fwd04 \
