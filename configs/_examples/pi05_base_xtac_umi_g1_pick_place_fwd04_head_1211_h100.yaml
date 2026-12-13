@@ -1,0 +1,47 @@
+# Full fine-tune on 8xH100 using only the G1 pick-place UMI recording with head video.
+# Rebase onto the forward-04 start TCPs before computing normalization stats.
+#   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \
+#       --src-repo-id Xense/xtac-umi-g1-pick-place-new-261211 \
+#       --dst-repo-id Xense/xtac-umi-g1-pick-place-new-261211-fwd04 \
+#       --left-home 1.0911461115 0.0225778054 -0.2173879445 \
+#         0.1771182418 -0.3903220892 0.7184417844 -0.5478312969 \
+#       --right-home 1.0911401510 -0.0226341113 -0.2174329311 \
+#         0.1767985225 0.3901600540 0.7184878588 0.5479896069 \
+#       --no-yaw-from-head
+lr_schedule:
+  type: CosineDecaySchedule
+  warmup_steps: 1000
+  peak_lr: 2.5e-5
+  decay_steps: 30000
+  decay_lr: 2.5e-6
+model:
+  type: Pi0Config
+  pi05: true
+  batch_image_views: true
+  max_token_len: 128
+  discrete_state_input: true
+  enable_training_time_rtc: false
+weight_loader:
+  type: CheckpointWeightLoader
+  params_path: gs://openpi-assets/checkpoints/pi05_base/params
+data:
+  type: LeRobotXtacUmiDataConfig
+  repo_id: Xense/xtac-umi-g1-pick-place-new-261211-fwd04
+  use_head_camera: true
+  head_camera_key: observation.images.head_left
+  use_delta_cartesian_actions: true
+  base_config:
+    tactile: false
+    prompt_from_task: true
+    video_backend: pyav
+  default_prompt: pick the yellow cube and the purple cube into the box.
+ema_decay: null
+batch_size: 256
+num_workers: 64
+fsdp_devices: 8
+num_train_steps: 60000
+save_interval: 10000
+keep_period: 10000
+log_interval: 100
+strict_batch_order: false
+project_name: xense-openpi-hubo

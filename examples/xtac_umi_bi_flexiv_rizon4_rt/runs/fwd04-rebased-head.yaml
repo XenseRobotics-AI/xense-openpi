@@ -1,0 +1,14 @@
+# Client for pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 on forward-04.
+# The bench RealSense supplies the head view. Start with a dry run.
+
+robot_recipe: forward-04
+use_head_camera: true
+dry_run: true
+go_to_start: true
+
+host: localhost
+port: 8000
+
+runtime_hz: 30.0
+num_episodes: 1
+log_level: INFO

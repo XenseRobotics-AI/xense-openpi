@@ -22,14 +22,15 @@ from the merged values, per episode and in ``meta/stats.json``.
 Source videos are hard-linked. The UMI files keep their names, and the robot files get
 the file indices after them. Real video references keep their original from/to timestamps.
 With ``--head-camera-key``, the robot head camera is included. UMI episodes without a head
-camera share one black video and have ``observation.head_valid`` set to false.
+camera at that key share one black video and have ``observation.head_valid`` set to false.
+Use ``--umi-head-camera-key observation.images.head_left`` to select a UMI stream explicitly.
+Its episode references and videos are linked under ``--head-camera-key``, and each source's
+head video is validated against its own metadata, allowing mixed resolutions and formats.
 
-The two sources record the wrist cameras at different resolutions. ``meta/info.json``
-declares one shape per camera, and it keeps the UMI's, so that shape is wrong for the
-robot episodes. LeRobot does not use it to decode: each frame comes out at the resolution
-of its own file, and the training transforms resize every frame to the model's input
-size. ``meta/merge.json`` records the shape of each source, together with the source repo
-ids, the episodes and frames that came from each, the dim order and the linked files.
+``meta/info.json`` declares one shape per camera, using the UMI wrist shapes and the
+robot head shape. LeRobot decodes each file at its original resolution, and the training
+transforms resize every frame to the model's input size. ``meta/merge.json`` records the
+shapes of both sources along with the episode ranges, dim order and linked files.
 
     python -m examples.xtac_umi_bi_flexiv_rizon4_rt.merge_robot_dataset \\
         --umi-repo-id Xense/xtac-umi-g1-pick-place-261119-fwd04 \\
@@ -79,8 +80,10 @@ class Args:
     # Dataset root containing org/name dirs; defaults to $HF_LEROBOT_HOME (~/.cache/huggingface/lerobot).
     lerobot_home: pathlib.Path | None = None
     overwrite: bool = False
-    # Optional video feature to retain, e.g. observation.images.head.
+    # Robot head video feature and merged output key, e.g. observation.images.head.
     head_camera_key: str | None = None
+    # Explicit UMI head video feature. Validates its format independently of the robot's.
+    umi_head_camera_key: str | None = None
 
 
 @dataclasses.dataclass
@@ -205,8 +208,12 @@ def _head_video_spec(source: Source, key: str, expected: _HeadVideoSpec | None =
         }
         declared = feature.get("info") or {}
         for field, value in actual.items():
-            if field in declared and declared[field] != value:
-                raise SystemExit(f"{path}: head video {field} is {value}, declared {declared[field]}")
+            if field not in declared or declared[field] == value:
+                continue
+            # FFmpeg reports full-range YUV420P as yuvj420p. The declared layout is still 4:2:0.
+            if field == "video.pix_fmt" and (declared[field], value) == ("yuv420p", "yuvj420p"):
+                continue
+            raise SystemExit(f"{path}: head video {field} is {value}, declared {declared[field]}")
         if first_spec is None:
             first_spec = spec
         if spec != first_spec:
@@ -255,6 +262,9 @@ def _vectors(source: Source, key: str) -> np.ndarray:
 
 
 def main(args: Args) -> None:
+    head_key = args.head_camera_key
+    if args.umi_head_camera_key is not None and head_key is None:
+        raise SystemExit("--umi-head-camera-key requires --head-camera-key")
     home_root = args.lerobot_home or pathlib.Path(
         os.environ.get("HF_LEROBOT_HOME", pathlib.Path.home() / ".cache/huggingface/lerobot")
     )
@@ -287,7 +297,7 @@ def main(args: Args) -> None:
     out = pd.concat([umi.data[columns], robot_data[columns]], ignore_index=True)
     out["index"] = np.arange(len(out))
 
-    head_key = args.head_camera_key
+    explicit_umi_head = args.umi_head_camera_key is not None
     video_keys, umi_episodes = VIDEO_KEYS, umi.episodes
     head_provenance, black_video = None, None
     if head_key is not None:
@@ -299,7 +309,7 @@ def main(args: Args) -> None:
                     f"{source.root}: already contains {HEAD_VALID_KEY}; nested head merges are unsupported"
                 )
         spec = _head_video_spec(robot, head_key)
-        umi_has_head = head_key in umi.info["features"]
+        umi_has_head = explicit_umi_head or head_key in umi.info["features"]
         head_provenance = {
             "key": head_key,
             "feature_source": "robot",
@@ -307,7 +317,17 @@ def main(args: Args) -> None:
             "black_video": None,
         }
         if umi_has_head:
-            _head_video_spec(umi, head_key, expected=spec)
+            umi_head_key = args.umi_head_camera_key if args.umi_head_camera_key is not None else head_key
+            umi_spec = _head_video_spec(umi, umi_head_key, expected=None if explicit_umi_head else spec)
+            if explicit_umi_head:
+                head_provenance["source_keys"] = {"umi": umi_head_key, "robot": head_key}
+                head_provenance["pixel_formats"] = {"umi": umi_spec.pixel_format, "robot": spec.pixel_format}
+                umi_episodes = umi.episodes.assign(
+                    **{
+                        f"videos/{head_key}/{field}": umi.episodes[f"videos/{umi_head_key}/{field}"]
+                        for field in VIDEO_FIELDS
+                    }
+                )
         else:
             fps = umi.info["fps"]
             if not np.allclose(
@@ -346,24 +366,31 @@ def main(args: Args) -> None:
         robot_episodes[file_column] = [file for _, file in new]
 
         synthetic = key == head_key and black_video is not None
+        umi_key = args.umi_head_camera_key if key == head_key and args.umi_head_camera_key is not None else key
+        umi_links = (
+            []
+            if synthetic
+            else [(_video_path(umi.info, umi_key, *old), _video_path(umi.info, key, *old)) for old in umi_files]
+        )
         linked_files[key] = {
-            "umi": [] if synthetic else [_video_path(umi.info, key, *old) for old in umi_files],
+            "umi": [old for old, _ in umi_links],
             "robot": {
                 _video_path(robot.info, key, *old): _video_path(umi.info, key, *new) for old, new in moved.items()
             },
         }
-        links += [(umi.root / name, name) for name in linked_files[key]["umi"]]
+        links += [(umi.root / old, new) for old, new in umi_links]
         links += [(robot.root / old, new) for old, new in linked_files[key]["robot"].items()]
         shapes[key] = {
-            "umi": None if synthetic else umi.info["features"][key]["shape"],
+            "umi": None if synthetic else umi.info["features"][umi_key]["shape"],
             "robot": robot.info["features"][key]["shape"],
         }
-        if key != head_key and shapes[key]["umi"] != shapes[key]["robot"]:
+        if not synthetic and shapes[key]["umi"] != shapes[key]["robot"]:
             logger.warning(
-                "%s: UMI frames are %s and robot frames are %s; info.json keeps the UMI shape",
+                "%s: UMI frames are %s and robot frames are %s; info.json keeps the %s shape",
                 key,
                 shapes[key]["umi"],
                 shapes[key]["robot"],
+                "robot" if key == head_key else "UMI",
             )
     if missing := [str(src) for src, _ in links if not src.is_file()]:
         raise SystemExit(f"Missing video files: {missing}")

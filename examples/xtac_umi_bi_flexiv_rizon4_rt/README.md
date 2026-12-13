@@ -98,3 +98,31 @@ require a server that advertises the setting.
 Dry-run suppresses policy actions, but the robot still connects and the episode
 reset can move it to the configured start pose. Add `--args.no-go-to-start` when
 the connection itself must not perform that move.
+
+## Train and serve the UMI-only head-camera example
+
+With the source recording in the local LeRobot cache, run the rebase command in the
+[training YAML](../../configs/_examples/pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100.yaml).
+Training uses both wrists and `observation.images.head_left` from the UMI recording.
+
+```bash
+python scripts/compute_norm_stats.py \
+    --config-name pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --skip-hub-sync
+python scripts/train.py pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --exp-name=umi-head
+```
+
+Serve the trained checkpoint with the same YAML.
+
+```bash
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 \
+    --policy.dir=checkpoints/pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100/umi-head/59999
+```
+
+In the `lerobot-xense` environment, start the [client preset](runs/fwd04-rebased-head.yaml).
+It uses the forward-04 RealSense as the head input and defaults to dry-run.
+
+```bash
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
+    --args.run fwd04-rebased-head --args.host 192.168.142.220
+```

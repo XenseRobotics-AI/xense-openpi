@@ -266,12 +266,12 @@ _HEAD_FILE_0 = f"videos/{HEAD}/chunk-000/file-000.mp4"
 _HEAD_FILE_1 = f"videos/{HEAD}/chunk-000/file-001.mp4"
 
 
-def _encode_test_video(av, path, *, width, length, codec, fps=_FPS):
+def _encode_test_video(av, path, *, width, length, codec, fps=_FPS, pixel_format="yuv420p"):
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), "w") as container:
         stream = container.add_stream(codec, rate=fps)
         stream.height, stream.width = _HEIGHT, width
-        stream.pix_fmt = "yuv420p"
+        stream.pix_fmt = pixel_format
         stream.gop_size = 2
         for index in range(length):
             rgb = np.full((_HEIGHT, width, 3), 30 + 12 * index, dtype=np.uint8)
@@ -281,11 +281,21 @@ def _encode_test_video(av, path, *, width, length, codec, fps=_FPS):
         container.mux(stream.encode())
 
 
-def _head_sources(tmp_path, *, umi_has_head=False, umi_head_width=_WIDTH, umi_head_codec="libx264"):
+def _head_sources(
+    tmp_path,
+    *,
+    umi_has_head=False,
+    umi_head_width=_WIDTH,
+    umi_head_codec="libx264",
+    umi_head_key=HEAD,
+    umi_head_pixel_format="yuv420p",
+):
     import av
 
     args = merge.Args("Xense/umi", "Xense/robot", "Xense/dst", tmp_path, overwrite=True, head_camera_key=HEAD)
-    umi_files = UMI_FILES if umi_has_head else {key: UMI_FILES[key] for key in merge.VIDEO_KEYS}
+    umi_files = {key: UMI_FILES[key] for key in merge.VIDEO_KEYS}
+    if umi_has_head:
+        umi_files[umi_head_key] = UMI_FILES[HEAD]
     for repo_id, names, lengths, files in (
         (args.umi_repo_id, UMI_NAMES, UMI_LENGTHS, umi_files),
         (args.robot_repo_id, ROBOT_NAMES, ROBOT_LENGTHS, ROBOT_FILES),
@@ -299,15 +309,16 @@ def _head_sources(tmp_path, *, umi_has_head=False, umi_head_width=_WIDTH, umi_he
         info["features"]["timestamp"]["dtype"] = "float32"
         episodes = pd.read_parquet(root / _EPISODES)
         for key, file_indices in files.items():
-            width, codec = _WIDTH, "libx264"
+            width, codec, pixel_format = _WIDTH, "libx264", "yuv420p"
             preroll = 0
-            if key == HEAD:
+            if key == (HEAD if is_robot else umi_head_key):
                 if is_robot:
                     preroll = _ROBOT_HEAD_PREROLL
                     for field in ("from_timestamp", "to_timestamp"):
                         episodes[f"videos/{HEAD}/{field}"] += preroll / _FPS
                 else:
                     width, codec = umi_head_width, umi_head_codec
+                    pixel_format = umi_head_pixel_format
                 info["features"][key].update(
                     names=["height", "width", "channels"] if is_robot else ["h", "w", "c"],
                     info={
@@ -324,7 +335,9 @@ def _head_sources(tmp_path, *, umi_has_head=False, umi_head_width=_WIDTH, umi_he
             for file_index in sorted(set(file_indices)):
                 path = root / info["video_path"].format(video_key=key, chunk_index=0, file_index=file_index)
                 length = sum(n for n, index in zip(lengths, file_indices, strict=True) if index == file_index)
-                _encode_test_video(av, path, width=width, length=length + preroll, codec=codec)
+                _encode_test_video(
+                    av, path, width=width, length=length + preroll, codec=codec, pixel_format=pixel_format
+                )
         (root / _INFO).write_text(json.dumps(info))
         episodes.to_parquet(root / _EPISODES)
     return args
@@ -414,6 +427,45 @@ def test_both_sources_keep_head_video_and_write_all_valid(tmp_path):
     provenance = json.loads((dst / "meta/merge.json").read_text())
     assert provenance["head_camera"]["black_video"] is None
     assert provenance["head_camera"]["head_valid"]["umi"] is True
+
+
+def test_explicit_umi_head_key_keeps_both_resolutions_and_original_video_references(tmp_path):
+    umi_head = "observation.images.head_left"
+    args = _head_sources(
+        tmp_path, umi_has_head=True, umi_head_key=umi_head, umi_head_width=48, umi_head_pixel_format="yuvj420p"
+    )
+    args = dataclasses.replace(args, umi_head_camera_key=umi_head)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    umi, robot = tmp_path / args.umi_repo_id, tmp_path / args.robot_repo_id
+    umi_head_file = f"videos/{umi_head}/chunk-000/file-000.mp4"
+    assert (dst / _HEAD_FILE_0).samefile(umi / umi_head_file)
+    assert (dst / _HEAD_FILE_1).samefile(robot / _HEAD_FILE_0)
+    assert pd.read_parquet(dst / _FRAMES)[merge.HEAD_VALID_KEY].all()
+    episodes = pd.read_parquet(dst / _EPISODES)
+    assert not any(umi_head in column for column in episodes)
+    for field in ("from_timestamp", "to_timestamp"):
+        column = f"videos/{HEAD}/{field}"
+        np.testing.assert_array_equal(
+            episodes[column],
+            [
+                *pd.read_parquet(umi / _EPISODES)[f"videos/{umi_head}/{field}"],
+                *pd.read_parquet(robot / _EPISODES)[column],
+            ],
+        )
+    provenance = json.loads((dst / "meta/merge.json").read_text())
+    assert provenance["head_camera"]["source_keys"] == {"umi": umi_head, "robot": HEAD}
+    assert provenance["head_camera"]["pixel_formats"] == {"umi": "yuvj420p", "robot": "yuv420p"}
+    assert provenance["head_camera"]["black_video"] is None
+    assert provenance["video_shapes"][HEAD] == {"umi": [_HEIGHT, 48, 3], "robot": [_HEIGHT, _WIDTH, 3]}
+
+
+def test_explicit_umi_head_key_requires_a_real_source_and_output_key(tmp_path):
+    args = dataclasses.replace(_head_sources(tmp_path), umi_head_camera_key="observation.images.head_left")
+    with pytest.raises(SystemExit, match="must be declared as a video feature"):
+        merge.main(args)
+    with pytest.raises(SystemExit, match="--umi-head-camera-key requires --head-camera-key"):
+        merge.main(dataclasses.replace(args, head_camera_key=None))
 
 
 @pytest.mark.parametrize(("width", "codec"), [(48, "libx264"), (_WIDTH, "mpeg4")])
