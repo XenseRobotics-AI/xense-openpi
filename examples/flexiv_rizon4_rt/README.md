@@ -131,7 +131,7 @@ silently ignored.
 | Backend | Hardware | Key knobs |
 |---|---|---|
 | `serial` | parallel jaw, USB serial | `gripper_v_max`, `gripper_f_max`, `gripper_min_pos`, `gripper_max_pos`, `side`/`port`/`sn` |
-| `taccap_follower` | centric TacCap, FDCAN | `kp`, `kd`, `feedforward_torque`, `control_hz`, `side` |
+| `taccap_follower` | centric TacCap, FDCAN | `auto_discover_cameras`, `enable_tactile`, `undistort_wrist`, `require_calibrated`, `side` |
 
 A single arm has no side to infer, so the `serial` backend needs `side` (or an
 explicit `port`/`sn`) to find its board. See

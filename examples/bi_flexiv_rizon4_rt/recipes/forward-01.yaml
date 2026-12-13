@@ -38,15 +38,17 @@ robot:
   # Both grippers -> xense.taccap FollowerGripper (matched pair, single switch).
   gripper:
     type: taccap_follower
-    kp: 8.0                     # MIT impedance stiffness (Nm/rad)
-    kd: 1.0                     # MIT impedance damping (Nm·s/rad)
-    feedforward_torque: 0.0     # Nm; negative = clamp harder. |ff| <= 3.5
-    control_hz: 200             # ControlLoop resubmit rate
     auto_discover_cameras: true
+    enable_tactile: true
+    # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+    # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+    # on (it is applied to the wrist camera as it is discovered); a recipe that
+    # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+    # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+    # with a warning — close, but not this unit's.
+    undistort_wrist: false
+    # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
     require_calibrated: true
     init_open: true
-    # Everything else worth tuning, at its default — uncomment to change.
-    # side: left        # stamped automatically per arm — do not set here
-    # mcu_device: null  # explicit MCU path; the arm fills this from discovery
   left_use_gripper: true
   right_use_gripper: true

@@ -18,7 +18,7 @@ robot:
   right_home_position_degree: [86.67, 68.95, 23.3, 109.2, -2.8, 88.52, 3.12]
 
   # ── Cameras ─────────────────────────────────────────────────────────────────
-  # Only the head is pinned: the serial gripper sniffs its own wrist + GSPS
+  # Only the head is pinned: the TacCap gripper sniffs its own wrist + GSPS
   # tactile cameras off its USB hub at connect (gripper.auto_discover_cameras).
   cameras:
     head:
@@ -31,7 +31,7 @@ robot:
       use_depth: false
 
   # ── Gripper ── One block for both arms; `side` is stamped per arm at build time.
-  # Both grippers use the serial gripper interface (matched pair, single switch).
+  # Both grippers -> xense.taccap FollowerGripper (matched pair, single switch).
   gripper:
     type: taccap_follower
     auto_discover_cameras: true

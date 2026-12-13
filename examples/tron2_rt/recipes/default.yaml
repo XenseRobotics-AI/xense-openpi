@@ -72,14 +72,18 @@ robot:
   # by Tron2RTConfig.  The .4 service owns the USB devices and camera streams.
   gripper:
     type: taccap_follower
-    kp: 8.0
-    kd: 1.0
-    feedforward_torque: 0.0
-    control_hz: 100
-    init_open: true
-    require_calibrated: true
     auto_discover_cameras: true
-    enable_tactile: false
+    enable_tactile: true
+    # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+    # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+    # on (it is applied to the wrist camera as it is discovered); a recipe that
+    # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+    # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+    # with a warning — close, but not this unit's.
+    undistort_wrist: false
+    # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
+    require_calibrated: true
+    init_open: true
     # The top-level endpoint below is copied into both side-specific followers.
   taccap_remote_url: http://10.192.1.4:8765
   taccap_remote_auto_enable: true

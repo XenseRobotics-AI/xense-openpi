@@ -5,9 +5,8 @@
 # plus a plausible gripper block. There is no committed single-arm bench in
 # lerobot-xense's recipes/ to transcribe from, so nothing here has been verified
 # against hardware: `robot_sn` is the dataclass default (it happens to be
-# diagonal-02's left arm), the camera paths are placeholders, and the gripper
-# backend is a guess. Copy this file to <bench>.yaml, fill in what is actually
-# bolted to your bench, and pass that name.
+# diagonal-02's left arm), and the camera paths are placeholders. Copy this file
+# to <bench>.yaml, fill in what is actually bolted to your bench, and pass that name.
 #
 # Bench hardware only; run tuning stays on the CLI (see recipes/README.md).
 
@@ -53,9 +52,8 @@ robot:
     #   fps: 30
 
   # ── Gripper ─────────────────────────────────────────────────────────────────
-  # One typed block, decoded through lerobot.grippers.GripperConfig. A single arm
-  # has no side to infer, so the serial backend needs `side` (or `port` / `sn`)
-  # to find its board.
+  # One typed block, decoded through lerobot.grippers.GripperConfig. TacCap
+  # defaults to the left unit; set `side: right` for a right-hand gripper.
   #
   # Required for this example: its state and action vectors are 10D ending in
   # gripper.pos, and lerobot only emits that key when a gripper is configured.
@@ -63,25 +61,16 @@ robot:
   # gripper.pos, but get_observation() omits it. real_env.py rejects that up
   # front rather than letting the first observation KeyError.)
   gripper:
-    type: serial
-    side: left              # parity discovery: odd board SN -> left
-    gripper_v_max: 100.0    # mm/s
-    gripper_f_max: 40.0     # N
-    gripper_min_pos: 0.0    # mm — fully closed
-    gripper_max_pos: 85.0   # mm — fully open
-    serial_timeout: 1.0
+    type: taccap_follower
+    auto_discover_cameras: true
+    enable_tactile: true
+    # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+    # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+    # on (it is applied to the wrist camera as it is discovered); a recipe that
+    # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+    # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+    # with a warning — close, but not this unit's.
+    undistort_wrist: false
+    # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
+    require_calibrated: true
     init_open: true
-    # Inert on this driver — only the bimanual one injects discovered cameras.
-    # Off, so the recipe stays the single source of truth for `cameras:`.
-    auto_discover_cameras: false
-    # port: ""              # explicit /dev path; overrides sn + side
-    # sn: null              # board SN; scanned across ports when port unset
-  #
-  # The other backend, for a centric TacCap gripper:
-  # gripper:
-  #   type: taccap_follower
-  #   side: left
-  #   kp: 8.0                   # MIT impedance stiffness (Nm/rad)
-  #   kd: 1.0                   # damping (Nm·s/rad)
-  #   feedforward_torque: 0.0   # Nm; negative = clamp harder. |ff| <= 3.5
-  #   control_hz: 200

@@ -118,9 +118,6 @@ robot:
     # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
     require_calibrated: true
     init_open: true
-    # Everything else worth tuning, at its default — uncomment to change.
-    # side: left                          # stamped automatically per arm — do not set here
-    # mcu_device: null                    # explicit MCU path; the arm fills this from discovery
   left_use_gripper: true
   right_use_gripper: true
 
