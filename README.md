@@ -556,7 +556,7 @@ python scripts/serve_policy.py \
     --default-prompt="put the yellow cube and the purple cube into the box." \
     policy:checkpoint \
     --policy.config=pi05_base_xtac_umi_g1_clean_plates_fwd04_rebased_1201_h100 \
-    --policy.dir=/home/li/hubo/xense-openpi/checkpoints/59999
+    --policy.dir=checkpoints/pi05_base_xtac_umi_g1_clean_plates_fwd04_rebased_1201_h100/<exp_name>/59999
 
 ```
 
