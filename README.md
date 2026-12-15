@@ -550,7 +550,7 @@ python scripts/serve_policy.py \
     --default-prompt="Pick up the inspection probe, press it on each red-marked spot on the whiteboard one by one, put down the probe, pick up the eraser, and wipe off all the red marks." \
     policy:checkpoint \
     --policy.config=pi05_base_bi_flexiv_whiteboard_inspect_rtc_1109_h100 \
-    --policy.dir=/home/li/hubo/xense-openpi/checkpoints/pi05_base_bi_flexiv_whiteboard_inspect_rtc_1109_h100/39999
+    --policy.dir=checkpoints/pi05_base_bi_flexiv_whiteboard_inspect_rtc_1109_h100/<exp_name>/39999
 
 python scripts/serve_policy.py \
     --default-prompt="put the yellow cube and the purple cube into the box." \
