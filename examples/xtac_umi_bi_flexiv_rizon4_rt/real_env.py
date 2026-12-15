@@ -1,4 +1,4 @@
-"""BiFlexiv Rizon4 RT real environment for XTac-UMI inference, wrist cameras only.
+"""BiFlexiv Rizon4 RT real environment for XTac-UMI inference.
 
 Wraps the lerobot ``BiFlexivRizon4RT`` driver. The bench comes from a recipe YAML
 — this example reuses ``examples/bi_flexiv_rizon4_rt/recipes/`` (``forward-04`` is
@@ -17,14 +17,14 @@ alternative, regrouping dims somewhere downstream, is a silent off-by-nine
 waiting to happen.
 
 Differences from ``examples/bi_flexiv_rizon4_rt/real_env.py``:
-    - Only the two wrist cameras are connected. XTac-UMI data has no third-person
-      view, so the head camera the recipe pins is dropped before the robot is
-      constructed.
+    - Both wrist cameras are connected. The head camera from the recipe is
+      connected when ``use_head_camera`` is enabled.
     - Force/wrench readings are off: XTac-UMI checkpoints consume the 20D
       pose/gripper space only, and enabling force would change the state layout.
 """
 
 import collections
+import copy
 import time
 
 from lerobot.robots.bi_flexiv_rizon4_rt.config_bi_flexiv_rizon4_rt import BiFlexivRizon4RTConfig
@@ -53,8 +53,12 @@ STATE_KEYS: tuple[str, ...] = (
 _GRIPPER_INDICES = (STATE_KEYS.index("left_gripper.pos"), STATE_KEYS.index("right_gripper.pos"))
 
 
+def required_camera_names(*, use_head_camera: bool) -> tuple[str, ...]:
+    return (*_WRIST_CAMERAS, "head") if use_head_camera else _WRIST_CAMERAS
+
+
 class XtacUmiBiFlexivRizon4RTRealEnv:
-    """Native 20D XTac-UMI-ordered access to a BiFlexiv Rizon4 RT, wrist cameras only.
+    """Native 20D XTac-UMI-ordered access to a BiFlexiv Rizon4 RT.
 
     This class intentionally does not inherit the bi_flexiv example environment:
     that one emits the BiFlexiv dim order and carries a dm_env ``step()`` this
@@ -65,6 +69,8 @@ class XtacUmiBiFlexivRizon4RTRealEnv:
         self,
         robot_config: BiFlexivRizon4RTConfig,
         setup_robot: bool = True,
+        *,
+        use_head_camera: bool = False,
     ) -> None:
         """Wrap an already-decoded robot config.
 
@@ -73,6 +79,7 @@ class XtacUmiBiFlexivRizon4RTRealEnv:
                 — the recipe supplies bench hardware (arm SNs, start/home poses,
                 gripper block), with the CLI's run tuning merged on top.
             setup_robot: Connect immediately.
+            use_head_camera: Include the recipe's head camera in observations.
         """
         if robot_config.use_force:
             raise ValueError("XTac-UMI inference uses the 20D pose/gripper space; use_force must be False")
@@ -88,22 +95,26 @@ class XtacUmiBiFlexivRizon4RTRealEnv:
                 "vectors end each side with its gripper.pos, so both sides need one."
             )
 
-        self.config = robot_config
-        # The recipe pins a head RealSense for the teleop/record benches. Drop it
-        # before the robot object constructs or connects its cameras — XTac-UMI
-        # checkpoints mask the base_0_rgb slot out, so the frames would be
-        # captured, resized and thrown away.
-        self.config.cameras.pop("head", None)
-        # taccap grippers auto-discover their own wrist + tactile cameras at
-        # connect, so a recipe that lists no wrist camera is normal and fine; one
-        # that lists something else is a bench mismatch worth stopping for.
-        extra = set(self.config.cameras) - set(_WRIST_CAMERAS)
+        self._camera_names = required_camera_names(use_head_camera=use_head_camera)
+        self.config = copy.copy(robot_config)
+        # The driver can add auto-discovered wrist cameras during construction.
+        self.config.cameras = dict(robot_config.cameras)
+        if use_head_camera:
+            if "head" not in self.config.cameras:
+                raise ValueError("use_head_camera=True requires the robot recipe to declare a 'head' camera")
+        else:
+            self.config.cameras.pop("head", None)
+        expected = set(self._camera_names)
+        extra = self.config.cameras.keys() - expected
         if extra:
-            raise RuntimeError(
-                f"Expected only wrist cameras after dropping the head camera, got {tuple(sorted(extra))}"
-            )
+            raise RuntimeError(f"Unexpected camera keys in the robot recipe: {tuple(sorted(extra))}")
 
         self.robot = make_robot_from_config(self.config)
+        actual = set(self.robot.cameras)
+        if actual != expected:
+            raise RuntimeError(
+                f"Expected robot cameras {self._camera_names} after construction, got {tuple(sorted(actual))}"
+            )
         if setup_robot:
             self.setup_robot()
 
@@ -112,22 +123,22 @@ class XtacUmiBiFlexivRizon4RTRealEnv:
             f"Connecting BiFlexiv Rizon4 RT (left={self.config.left_robot_sn}, "
             f"right={self.config.right_robot_sn}, "
             f"gripper={self.config.gripper.type if self.config.gripper else None}), "
-            "wrist cameras only"
+            f"cameras={self._camera_names}"
         )
         self.robot.connect(calibrate=False, go_to_start=self.config.go_to_start)
-        logger.info("BiFlexiv Rizon4 RT connected; head camera is disabled")
+        logger.info("BiFlexiv Rizon4 RT connected")
 
     @staticmethod
     def get_qpos(obs: dict) -> np.ndarray:
         """Build the 20D state vector in XTac-UMI per-side-grouped order."""
         return np.asarray([obs[key] for key in STATE_KEYS], dtype=np.float32)
 
-    @staticmethod
-    def get_images(obs: dict) -> dict:
-        missing = set(_WRIST_CAMERAS) - set(obs)
+    def get_images(self, obs: dict) -> dict:
+        missing = tuple(camera for camera in self._camera_names if obs.get(camera) is None)
         if missing:
-            raise RuntimeError(f"Missing wrist camera observations: {tuple(sorted(missing))}")
-        return {camera: obs[camera] for camera in _WRIST_CAMERAS}
+            available = tuple(camera for camera in self._camera_names if obs.get(camera) is not None)
+            raise RuntimeError(f"Missing camera frames {missing}. Received frames from {available}.")
+        return {camera: obs[camera] for camera in self._camera_names}
 
     def get_observation(self) -> dict:
         raw_obs = self.robot.get_observation()

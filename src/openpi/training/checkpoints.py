@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as futures
 import dataclasses
+import json
 import logging
 from typing import Protocol
 
@@ -13,8 +14,15 @@ import orbax.checkpoint.future as future
 
 from openpi.shared import array_typing as at
 import openpi.shared.normalize as _normalize
+import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.training.utils as training_utils
+
+
+def _xtac_umi_head_camera_json(data_config: _config.DataConfig) -> str | None:
+    if data_config.xtac_umi_head_camera is None:
+        return None
+    return json.dumps(dataclasses.asdict(data_config.xtac_umi_head_camera))
 
 
 def initialize_checkpoint_dir(
@@ -74,6 +82,10 @@ def save_state(
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(directory / data_config.asset_id, norm_stats)
+
+        head_camera_json = _xtac_umi_head_camera_json(data_config)
+        if head_camera_json is not None:
+            (directory / "xtac_umi_head_camera.json").write_text(head_camera_json + "\n", encoding="utf-8")
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():

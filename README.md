@@ -547,10 +547,17 @@ python scripts/serve_policy.py \
     --policy.dir=checkpoints/pi05_base_bi_flexiv_assemble_box_with_phone_stand_lora_0430_merged_fixed_h100/pi05_base_bi_flexiv_assemble_box_with_phone_stand_lora_0430_merged_fixed_h100_0430/79999
 
 python scripts/serve_policy.py \
-    --default-prompt="assemble the box with the phone stand" \
+    --default-prompt="Pick up the inspection probe, press it on each red-marked spot on the whiteboard one by one, put down the probe, pick up the eraser, and wipe off all the red marks." \
     policy:checkpoint \
-    --policy.config=pi05_base_bi_flexiv_assemble_box_with_phone_stand_lora_0430_merged_fixed_h100 \
-    --policy.dir=checkpoints/pi05_base_bi_flexiv_assemble_box_with_phone_stand_lora_0430_merged_fixed_h100/pi05_base_bi_flexiv_assemble_box_with_phone_stand_lora_0430_merged_fixed_h100_0510/66000
+    --policy.config=pi05_base_bi_flexiv_whiteboard_inspect_rtc_1023_h100 \
+    --policy.dir=checkpoints/pi05_base_bi_flexiv_whiteboard_inspect_rtc_1023_h100/<exp_name>/39999
+
+python scripts/serve_policy.py \
+    --default-prompt="put the yellow cube and the purple cube into the box." \
+    policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100 \
+    --policy.dir=checkpoints/pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100/<exp_name>/59999
+
 ```
 
 #### BiFlexiv - shoe_insole_retrieval_and_packing_0 inference

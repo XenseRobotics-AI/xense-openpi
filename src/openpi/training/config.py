@@ -68,6 +68,15 @@ class AssetsConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class XtacUmiHeadCameraConfig:
+    """Effective XTac-UMI head camera settings recorded in checkpoint assets."""
+
+    use_head_camera: bool
+    head_camera_key: str | None
+    head_valid_key: str | None
+
+
+@dataclasses.dataclass(frozen=True)
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
@@ -113,6 +122,12 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
+
+    # LeRobot dataset features to check before constructing the training dataset.
+    required_video_keys: tuple[str, ...] = ()
+    required_scalar_keys: tuple[str, ...] = ()  # Boolean or real numeric scalars.
+    # None for data configs outside XTac-UMI.
+    xtac_umi_head_camera: XtacUmiHeadCameraConfig | None = None
 
 
 DATASET_ROOT_ENV = "OPENPI_LEROBOT_DATASET_ROOT"
@@ -699,6 +714,46 @@ class LeRobotDobotNova5DataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotRebotB601DataConfig(LeRobotDobotNova5DataConfig):
+    """Single-arm Rebot B601 RT Cartesian recordings with one gripper.
+
+    State/action layout is the same 10D Cartesian order as Dobot Nova5: TCP
+    position and 6D rotation (0:9), followed by gripper position (9). Reuse its
+    single-arm image transforms, delta mask, and 10D output trimming. The wrist
+    image occupies the model's right-wrist slot, matching the single-arm Rebot
+    deployment example; the left-wrist slot is masked.
+
+    Xense/grass_lift_1208 names its wrist stream ``observation.images.left_wrist``.
+    Override repack_transforms for recordings that use a different camera key.
+    """
+
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default=_transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {
+                            "head": "observation.images.head",
+                            "wrist": "observation.images.left_wrist",
+                        },
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        return dataclasses.replace(
+            super().create(assets_dirs, model_config),
+            repack_transforms=self.repack_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class LeRobotXtacUmiDataConfig(DataConfigFactory):
     """
     Data config for XTac-UMI bimanual datasets in LeRobot format (TacVerse/taccap-g1-*).
@@ -713,27 +768,26 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
     deployment example assembles its state vector per-side-grouped to match
     (examples/xtac_umi_bi_flexiv_rizon4_rt).
 
-    Cameras: left_wrist, right_wrist, plus an optional head camera
-    (`use_head_camera`). Without one, the model's base_0_rgb slot is a black
-    image with image_mask=False - see xtac_umi_policy.XtacUmiInputs.
+    Handheld UMI recordings have only left_wrist and right_wrist cameras. A robot
+    dataset with a head view can enable `use_head_camera` and select its head
+    video with `head_camera_key`. Mixed datasets can also set `head_valid_key`
+    to mask the head view on UMI samples. The masked base_0_rgb slot is black.
 
-    For 29D xtac_umi_g1 recordings, set drop_head_pose=True to train only the
-    hands. With use_head_camera=True, head_camera_key selects one headset eye
-    (e.g. observation.images.head_left) for base_0_rgb.
+    The model sees the absolute 20D TCP state, so the poses must already be in the
+    robot's frame: the dataset has to be re-based onto the arms' start TCPs first
+    (examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py; its output is 20D
+    and in the Flexiv TCP convention). Raw 29D and 41D recordings, whose poses are
+    relative to the headset at record start, are rejected by XtacUmiStateActions.
     """
 
+    # Delta-encode the TCP dims against the current state; the gripper dims stay absolute.
     use_delta_cartesian_actions: bool = True
-    # UMI policy interface: TCP actions as SE(3) poses relative to the current gripper frame
-    # (inv(T_t) @ T_{t+k}) and a gripper-only model state. Frame-independent, so handheld
-    # Pico4-world data deploys on a robot base frame. Requires use_delta_cartesian_actions=False.
-    use_relative_pose_actions: bool = False
-    # If True, the dataset must have the head_camera_key column, which fills
-    # the base_0_rgb slot (image_mask=True). Default False: base_0_rgb is masked out.
+    # If True, the dataset must declare the head video and valid frames fill base_0_rgb.
     use_head_camera: bool = False
-    # G1 datasets have separate head_left/head_right streams; select one for base_0_rgb.
+    # Source video feature for base_0_rgb; the key depends on the dataset.
     head_camera_key: str = "observation.images.head"
-    # G1 appends 9D headset pose to state/action. Explicitly discard it when training only the hands.
-    drop_head_pose: bool = False
+    # Optional per-frame bool or 0/1 scalar column (e.g. observation.head_valid for mixed data).
+    head_valid_key: str | None = None
     # If provided, will be injected into the input data if the "prompt" key is not present.
     default_prompt: str | None = None
 
@@ -742,21 +796,16 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        if self.head_valid_key is not None and not self.use_head_camera:
+            raise ValueError("head_valid_key requires use_head_camera=True.")
+
         data_transforms = _transforms.Group(
             inputs=[
-                xtac_umi_policy.XtacUmiStateActions(drop_head_pose=self.drop_head_pose),
+                xtac_umi_policy.XtacUmiStateActions(),
                 xtac_umi_policy.XtacUmiInputs(use_head_camera=self.use_head_camera),
             ],
             outputs=[xtac_umi_policy.XtacUmiOutputs()],
         )
-
-        if self.use_delta_cartesian_actions and self.use_relative_pose_actions:
-            raise ValueError("use_relative_pose_actions replaces use_delta_cartesian_actions; set the latter to false.")
-        if self.use_relative_pose_actions:
-            data_transforms = data_transforms.push(
-                inputs=[xtac_umi_policy.XtacUmiRelativeActions()],
-                outputs=[xtac_umi_policy.XtacUmiAbsoluteActions()],
-            )
 
         if self.use_delta_cartesian_actions:
             # Per-side-grouped: TCP dims (0-8, 10-18) become deltas w.r.t. the current
@@ -769,30 +818,37 @@ class LeRobotXtacUmiDataConfig(DataConfigFactory):
 
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
 
+        base_config = self.create_base_config(assets_dirs, model_config)
+        required_video_keys = tuple(base_config.required_video_keys)
+        required_scalar_keys = tuple(base_config.required_scalar_keys)
+        head_camera_key = self.head_camera_key if self.use_head_camera else None
         images = {
             "left_wrist": "observation.images.left_wrist",
             "right_wrist": "observation.images.right_wrist",
         }
-        if self.use_head_camera:
-            images["head"] = self.head_camera_key
+        if head_camera_key is not None:
+            images["head"] = head_camera_key
+            required_video_keys += (head_camera_key,)
+
+        repack = {
+            "images": images,
+            "state": "observation.state",
+            "actions": "action",
+            "prompt": "task",
+        }
+        if self.head_valid_key is not None:
+            repack["head_valid"] = self.head_valid_key
+            required_scalar_keys += (self.head_valid_key,)
 
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
-            repack_transforms=_transforms.Group(
-                inputs=[
-                    _transforms.RepackTransform(
-                        {
-                            "images": images,
-                            "state": "observation.state",
-                            "actions": "action",
-                            "prompt": "task",
-                        }
-                    )
-                ]
-            ),
+            base_config,
+            repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform(repack)]),
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+            required_video_keys=required_video_keys,
+            required_scalar_keys=required_scalar_keys,
+            xtac_umi_head_camera=XtacUmiHeadCameraConfig(self.use_head_camera, head_camera_key, self.head_valid_key),
         )
 
 

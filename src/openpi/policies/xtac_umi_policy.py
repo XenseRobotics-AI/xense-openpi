@@ -3,10 +3,15 @@
 XTac-UMI data is collected with the handheld ``bi_taccap_gripper`` rig (see the
 ``xense-taccap-lerobot`` repo): two TacCap grippers, each tracked by a Pico4
 tracker, with a wrist camera and tactile sensors per side. There is no arm, so
-there is no third-person view and no robot base frame.
+there is no third-person view and no robot base frame. Training therefore uses
+recordings re-based onto a robot's start TCPs
+(``examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py``): state and
+actions are then robot base-frame poses, and the policy sees the absolute TCP state.
 
-State/action layout (20D) follows the recording rig's feature order verbatim
-(``BiTaccapGripper.observation_features``, which emits per side in turn)::
+The model state/action layout (20D) follows the recording rig's feature order verbatim
+(``BiTaccapGripper.observation_features``, which emits per side in turn). New collector
+recordings append 9D head pose and 12D TCP velocity fields; re-basing drops those fields,
+and these transforms require the resulting 20D layout::
 
     [ left_tcp.x, left_tcp.y, left_tcp.z, left_tcp.r1..r6,      # dims 0-8
       left_gripper.pos,                                         # dim  9
@@ -28,6 +33,7 @@ from typing import ClassVar
 
 import einops
 import numpy as np
+import torch
 
 from openpi import transforms
 
@@ -42,108 +48,29 @@ STATE_DIM = 20
 
 @dataclasses.dataclass(frozen=True)
 class XtacUmiStateActions(transforms.DataTransformFn):
-    """Select the two hands from a 29D G1 recording before delta encoding and normalization.
+    """Require the re-based 20D hand layout before delta encoding and normalization.
 
-    G1 recordings append a 9D headset pose to the original 20D hand layout.
-    Dropping it is explicit so a different recording layout cannot silently train.
+    Raw 29D and 41D recordings must be re-based onto the robot's start TCPs first.
+    The explicit check prevents their headset-relative poses from silently training.
     Works on individual samples and on batches used to compute normalization stats.
     """
 
-    drop_head_pose: bool = False
-
     def __call__(self, data: dict) -> dict:
         result = dict(data)
-        # Serving the resulting hand-only policy naturally supplies 20D state.
-        expected_dims = (STATE_DIM, STATE_DIM + 9) if self.drop_head_pose else (STATE_DIM,)
         for key in ("state", "actions"):
             if key not in data:
                 continue
             value = np.asarray(data[key])
-            if value.ndim == 0 or value.shape[-1] not in expected_dims:
-                raise ValueError(
-                    f"XTac-UMI {key} must have dimensions in {expected_dims} with "
-                    f"drop_head_pose={self.drop_head_pose}; got {value.shape}. "
-                    "For 29D xtac_umi_g1 recordings, set drop_head_pose=True to train only the hands."
-                )
-            result[key] = value[..., :STATE_DIM].copy()
+            if value.ndim == 0 or value.shape[-1] != STATE_DIM:
+                hint = ""
+                if value.ndim and value.shape[-1] in (29, 41):
+                    hint = (
+                        " This is a raw 29D or 41D xtac_umi_g1 recording; re-base it first with "
+                        "examples/xtac_umi_bi_flexiv_rizon4_rt/rebase_umi_dataset.py."
+                    )
+                raise ValueError(f"XTac-UMI {key} must be {STATE_DIM}D; got {value.shape}.{hint}")
+            result[key] = value.copy()
         return result
-
-
-@dataclasses.dataclass(frozen=True)
-class XtacUmiRelativeActions(transforms.DataTransformFn):
-    """SE(3) relative TCP actions and a gripper-only state, the UMI policy interface.
-
-    Each side's TCP target becomes ``inv(T_t) @ T_{t+k}``: the motion expressed in the
-    current gripper's own frame, so it is the same number whether poses come from the
-    Pico4 world frame (recording) or a Flexiv base frame (deployment). Gripper dims stay
-    absolute. The model-facing state keeps only the two gripper openings, since absolute
-    TCP poses are frame-dependent and would be out of distribution on the robot.
-
-    Without ``actions`` (inference), the 20D absolute state is stashed under
-    ``transforms.INFERENCE_CONTEXT_KEY`` for `XtacUmiAbsoluteActions`.
-    Works on individual samples and on batches used to compute normalization stats.
-    """
-
-    def __call__(self, data: dict) -> dict:
-        result = dict(data)
-        state = np.asarray(data["state"])
-        if state.shape[-1] != STATE_DIM:
-            raise ValueError(f"Expected {STATE_DIM}D absolute state, got {state.shape}")
-
-        if "actions" in data:
-            actions = np.array(data["actions"], copy=True)
-            for tcp in (LEFT_TCP, RIGHT_TCP):
-                actions[..., tcp] = _relative_pose9(state[..., None, tcp], actions[..., tcp])
-            result["actions"] = actions
-        else:
-            result[transforms.INFERENCE_CONTEXT_KEY] = {"absolute_state": state}
-
-        result["state"] = np.concatenate((state[..., LEFT_GRIPPER], state[..., RIGHT_GRIPPER]), axis=-1)
-        return result
-
-
-@dataclasses.dataclass(frozen=True)
-class XtacUmiAbsoluteActions(transforms.DataTransformFn):
-    """Compose `XtacUmiRelativeActions` outputs onto the current pose: ``T_t @ dT_k``."""
-
-    def __call__(self, data: dict) -> dict:
-        if "actions" not in data:
-            return data
-        result = dict(data)
-        context = result.pop(transforms.INFERENCE_CONTEXT_KEY, None)
-        if context is None:
-            raise ValueError("Relative actions need the absolute state stashed by XtacUmiRelativeActions")
-        state = np.asarray(context["absolute_state"])
-        actions = np.array(data["actions"], copy=True)
-        for tcp in (LEFT_TCP, RIGHT_TCP):
-            actions[..., tcp] = _compose_pose9(state[..., None, tcp], actions[..., tcp])
-        result["actions"] = actions
-        return result
-
-
-def _rotation_from_6d(r6: np.ndarray) -> np.ndarray:
-    """First two rotation-matrix columns -> 3x3 matrix, re-orthonormalized with Gram-Schmidt."""
-    first = r6[..., 0:3] / np.linalg.norm(r6[..., 0:3], axis=-1, keepdims=True)
-    second = r6[..., 3:6] - np.sum(first * r6[..., 3:6], axis=-1, keepdims=True) * first
-    second = second / np.linalg.norm(second, axis=-1, keepdims=True)
-    return np.stack((first, second, np.cross(first, second)), axis=-1)
-
-
-def _relative_pose9(reference: np.ndarray, target: np.ndarray) -> np.ndarray:
-    """``inv(T_ref) @ T_target`` for ``[x, y, z, r1..r6]`` poses (broadcasting)."""
-    rotation = _rotation_from_6d(reference[..., 3:9])
-    rotation_t = np.swapaxes(rotation, -1, -2)
-    position = np.einsum("...ij,...j->...i", rotation_t, target[..., :3] - reference[..., :3])
-    relative = rotation_t @ _rotation_from_6d(target[..., 3:9])
-    return np.concatenate((position, relative[..., :, 0], relative[..., :, 1]), axis=-1)
-
-
-def _compose_pose9(reference: np.ndarray, relative: np.ndarray) -> np.ndarray:
-    """``T_ref @ dT`` for ``[x, y, z, r1..r6]`` poses (broadcasting); inverse of `_relative_pose9`."""
-    rotation = _rotation_from_6d(reference[..., 3:9])
-    position = reference[..., :3] + np.einsum("...ij,...j->...i", rotation, relative[..., :3])
-    absolute = rotation @ _rotation_from_6d(relative[..., 3:9])
-    return np.concatenate((position, absolute[..., :, 0], absolute[..., :, 1]), axis=-1)
 
 
 def make_xtac_umi_example() -> dict:
@@ -164,8 +91,11 @@ class XtacUmiInputs(transforms.DataTransformFn):
 
     Expected inputs:
     - ``images``: dict[name, img], each ``[channel, height, width]``. Both wrist
-      cameras are required; ``head`` is required only when ``use_head_camera``.
-    - ``state``: ``[20]`` in the per-side-grouped layout described in the module
+      cameras are required. ``head`` is required when ``use_head_camera`` is
+      enabled and the sample's ``head_valid`` is true or absent.
+    - ``head_valid``: optional bool or numeric 0/1 scalar. A false value masks
+      the head view for this sample, even if a placeholder image was supplied.
+    - ``state``: ``[20]`` in the re-based per-side-grouped layout described in the module
       docstring.
     - ``actions``: ``[action_horizon, 20]`` (training only).
 
@@ -180,13 +110,10 @@ class XtacUmiInputs(transforms.DataTransformFn):
     # Accepted for client compatibility; consumed only when use_head_camera is True.
     OPTIONAL_CAMERAS: ClassVar[tuple[str, ...]] = ("head",)
 
-    # True: `head` is required and fills base_0_rgb with image_mask=True.
-    # False (default): base_0_rgb is a black image with image_mask=False.
+    # Enable the head view for samples with a valid head frame.
     use_head_camera: bool = False
 
     def __call__(self, data: dict) -> dict:
-        data = _decode_xtac_umi(data)
-
         in_images = data["images"]
         unexpected = set(in_images) - set(self.EXPECTED_CAMERAS) - set(self.OPTIONAL_CAMERAS)
         if unexpected:
@@ -196,17 +123,17 @@ class XtacUmiInputs(transforms.DataTransformFn):
         if missing:
             raise ValueError(f"Missing required wrist cameras {tuple(sorted(missing))}; got {tuple(in_images)}")
 
-        left_wrist = in_images["left_wrist"]
-        right_wrist = in_images["right_wrist"]
+        head_valid = self.use_head_camera and _parse_head_valid(data.get("head_valid", True))
+        left_wrist = _decode_image(in_images["left_wrist"])
+        right_wrist = _decode_image(in_images["right_wrist"])
 
-        if self.use_head_camera:
-            if "head" not in in_images:
+        if head_valid:
+            head = in_images.get("head")
+            if head is None:
                 raise ValueError(f"use_head_camera=True but no 'head' image; got {tuple(in_images)}")
-            base_image = in_images["head"]
-            base_mask = np.True_
+            base_image = _decode_image(head)
         else:
             base_image = np.zeros_like(left_wrist)
-            base_mask = np.False_
 
         inputs = {
             "image": {
@@ -215,11 +142,11 @@ class XtacUmiInputs(transforms.DataTransformFn):
                 "right_wrist_0_rgb": right_wrist,
             },
             "image_mask": {
-                "base_0_rgb": base_mask,
+                "base_0_rgb": np.bool_(head_valid),
                 "left_wrist_0_rgb": np.True_,
                 "right_wrist_0_rgb": np.True_,
             },
-            "state": data["state"],
+            "state": np.asarray(data["state"]),
         }
 
         # Actions are only present during training.
@@ -244,17 +171,18 @@ class XtacUmiOutputs(transforms.DataTransformFn):
         return {"actions": np.asarray(data["actions"][:, :STATE_DIM])}
 
 
-def _decode_xtac_umi(data: dict) -> dict:
+def _decode_image(img) -> np.ndarray:
     """Normalize image dtype/layout: float [0,1] -> uint8, and CHW -> HWC."""
+    img = np.asarray(img)
+    if np.issubdtype(img.dtype, np.floating):
+        img = (255 * img).astype(np.uint8)
+    return einops.rearrange(img, "c h w -> h w c")
 
-    def convert_image(img):
-        img = np.asarray(img)
-        if np.issubdtype(img.dtype, np.floating):
-            img = (255 * img).astype(np.uint8)
-        return einops.rearrange(img, "c h w -> h w c")
 
-    return {
-        **data,
-        "state": np.asarray(data["state"]),
-        "images": {name: convert_image(img) for name, img in data["images"].items()},
-    }
+def _parse_head_valid(value) -> bool:
+    # LeRobot returns primitive Parquet values as zero-dimensional Torch tensors.
+    if isinstance(value, torch.Tensor) and value.ndim == 0:
+        value = value.item()
+    if not np.isscalar(value) or np.asarray(value).dtype.kind not in "buif" or value not in (0, 1):
+        raise ValueError(f"head_valid must be a bool or a numeric scalar equal to 0 or 1; got {value!r}")
+    return bool(value)

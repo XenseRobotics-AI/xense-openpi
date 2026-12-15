@@ -78,6 +78,7 @@ def _populate_data_configs() -> None:
             "LeRobotBiEliteDataConfig": _config.LeRobotBiEliteDataConfig,
             "LeRobotBiRebotB601DataConfig": _config.LeRobotBiRebotB601DataConfig,
             "LeRobotDobotNova5DataConfig": _config.LeRobotDobotNova5DataConfig,
+            "LeRobotRebotB601DataConfig": _config.LeRobotRebotB601DataConfig,
             "LeRobotXtacUmiDataConfig": _config.LeRobotXtacUmiDataConfig,
             # SimpleDataConfig deliberately omitted: it carries lambdas (data_transforms)
             # that cannot be serialized to YAML.

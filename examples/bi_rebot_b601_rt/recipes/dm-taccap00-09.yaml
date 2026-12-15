@@ -3,7 +3,7 @@
 # and matching joint-offset file, selected by motor_family=dm + taccap_follower.
 # Preserve this model, TCP frame, gains, reset poses and raw wrist images for the checkpoint.
 # USB bridges: plug RIGHT first, then LEFT (auto:first / auto:second).
-# Only tactile capture is disabled; the policy consumes head + two wrist cameras.
+# The policy consumes head + two wrist cameras.
 robot:
   type: bi_rebot_b601_rt
   id: bi_rebot_dm_taccap00_09
@@ -80,15 +80,16 @@ robot:
     gripper:
       type: taccap_follower
       side: left
-      controller: force_position
-      motor_stream_hz: 100
-      print_status: false
-      status_print_hz: 5.0
-      close_speed_radps: 3.0
-      status_timeout_ms: 350
       auto_discover_cameras: true
-      enable_tactile: false
+      enable_tactile: true
+      # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+      # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+      # on (it is applied to the wrist camera as it is discovered); a recipe that
+      # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+      # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+      # with a warning — close, but not this unit's.
       undistort_wrist: false
+      # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
       require_calibrated: true
       init_open: true
     use_joint_observation: false
@@ -155,15 +156,16 @@ robot:
     gripper:
       type: taccap_follower
       side: right
-      controller: force_position
-      motor_stream_hz: 100
-      print_status: false
-      status_print_hz: 5.0
-      close_speed_radps: 3.0
-      status_timeout_ms: 350
       auto_discover_cameras: true
-      enable_tactile: false
+      enable_tactile: true
+      # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+      # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+      # on (it is applied to the wrist camera as it is discovered); a recipe that
+      # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+      # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+      # with a warning — close, but not this unit's.
       undistort_wrist: false
+      # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
       require_calibrated: true
       init_open: true
     use_joint_observation: false

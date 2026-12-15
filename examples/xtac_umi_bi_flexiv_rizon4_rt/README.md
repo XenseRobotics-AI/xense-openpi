@@ -2,7 +2,8 @@
 
 Serves a checkpoint trained on handheld XTac-UMI data (`bi_taccap_gripper`, see
 the `xense-taccap-lerobot` repo) on a dual Flexiv Rizon4 RT with taccap grippers.
-Only the two wrist cameras are connected; the head camera is never sent.
+The client uses both wrist cameras by default. It can also stream the bench's
+head camera for checkpoints trained with head input.
 
 ## Dim order
 
@@ -23,37 +24,45 @@ columns of the rotation matrix.
 
 ## Coordinate frames
 
-There is **no world/base frame conversion**. XTac-UMI poses are recorded in the
-Pico4 gravity-aligned world frame and the Flexiv reports base-frame poses; the
-policy bridges that gap through `use_delta_cartesian_actions` (TCP dims are
-delta-encoded against the current state at train and inference time), not through
-an extrinsic calibration or a per-episode re-basing.
-
-The one conversion that does happen is the **gripper end-frame change of basis**
-(`gripper_frame.py`): the Flexiv driver reports TCP orientations with z along the
-fingertips (y right, x up) while the training data uses x along the fingertips
-(y left, z up). The change of basis is a constant, self-inverse rotation applied
-at the websocket boundary; translation is untouched.
-
-That axis claim is a hardware/CAD fact this repo cannot verify. If a bench's
-driver already reports UMI-convention poses, turn it off:
+Checkpoints are trained on **re-based** data. `rebase_umi_dataset.py` composes
+each handheld episode onto the arms' start TCPs, the offline equivalent of
+teleoperating the arms with the hands. Its output state and actions are Flexiv
+base-frame poses in the Flexiv TCP convention, so **the client converts nothing**:
+the 20D state the driver reports goes to the server as is, and the actions come
+back executable.
 
 ```bash
---args.no-align-gripper-frames
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.rebase_umi_dataset \
+    --src-repo-id Xense/<recording> --dst-repo-id Xense/<recording>-fwd04 \
+    --left-home  x y z qw qx qy qz \
+    --right-home x y z qw qx qy qz
 ```
+
+The homes are the Flexiv `tcp_pose` of each arm at the recipe's start joints. Keep
+`go_to_start` on so an episode begins where the training data does.
+
+A raw recording cannot be trained directly: its poses are relative to the headset
+at record start, not to the robot. `LeRobotXtacUmiDataConfig` accepts only the 20D
+re-based layout and rejects raw 29D and 41D recordings. Re-base them first to drop
+the head pose and TCP velocities and convert the hand poses into the robot frame.
 
 ## Start the policy server
 
 ```bash
-python scripts/serve_policy.py policy:checkpoint \
-    --policy.config=pi05_base_xtac_umi_pick_up_cube_0807_h200 \
-    --policy.dir=<checkpoint_dir> \
-    --port=8000
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_1120_h100 \
+    --policy.dir=/path/to/checkpoint
 ```
 
-The checkpoint must have been trained with the current XTac-UMI conventions:
-`base_0_rgb` black and masked out, left wrist in the left slot, right wrist in
-the right slot, 20D per-side-grouped state/action.
+The checkpoint must have been trained on re-based data with the 20D
+per-side-grouped state/action layout. Both wrist cameras feed their respective
+model slots. With head input off, `base_0_rgb` is black and masked out.
+
+Match `data.use_head_camera` in the training YAML, the configuration selected by
+`--policy.config` at serve time, and the client setting. Use the original training
+YAML to serve the checkpoint. The server checks the recorded training setting in
+`assets/xtac_umi_head_camera.json` when the checkpoint contains that file. For
+older checkpoints without it, the server logs a warning and uses the serve YAML.
 
 ## Run the client
 
@@ -75,10 +84,45 @@ python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
 
 `--args.robot-recipe` reuses `examples/bi_flexiv_rizon4_rt/recipes/` so benches
 are defined once for the repo; `forward-04` is the taccap-gripper bench. A path
-to any recipe YAML works too. The head camera the recipe pins is dropped at
-construction, and `use_force` / `gripper.enable_tactile` are forced off — the
-checkpoint consumes the 20D pose/gripper space only.
+to any recipe YAML works too. The client disables `use_force` and
+`gripper.enable_tactile` for the 20D pose/gripper layout.
+
+For a checkpoint trained and served with head input enabled, add
+`--args.use-head-camera` to the client command above or set
+`use_head_camera: true` in the client run YAML. The robot recipe must declare
+`robot.cameras.head`. The client compares its setting with the server metadata
+before constructing the robot environment. If the server omits the setting,
+the default wrist-only client logs a warning and continues. Head-enabled clients
+require a server that advertises the setting.
 
 Dry-run suppresses policy actions, but the robot still connects and the episode
 reset can move it to the configured start pose. Add `--args.no-go-to-start` when
 the connection itself must not perform that move.
+
+## Train and serve the UMI-only head-camera example
+
+With the source recording in the local LeRobot cache, run the rebase command in the
+[training YAML](../../configs/_examples/pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100.yaml).
+Training uses both wrists and `observation.images.head_left` from the UMI recording.
+
+```bash
+python scripts/compute_norm_stats.py \
+    --config-name pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --skip-hub-sync
+python scripts/train.py pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 --exp-name=umi-head
+```
+
+Serve the trained checkpoint with the same YAML.
+
+```bash
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100 \
+    --policy.dir=checkpoints/pi05_base_xtac_umi_g1_pick_place_fwd04_head_1211_h100/umi-head/59999
+```
+
+In the `lerobot-xense` environment, start the [client preset](runs/fwd04-rebased-head.yaml).
+It uses the forward-04 RealSense as the head input and defaults to dry-run.
+
+```bash
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
+    --args.run fwd04-rebased-head --args.host 192.168.142.220
+```
