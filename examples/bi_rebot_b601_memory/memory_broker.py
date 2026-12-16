@@ -38,8 +38,21 @@ class RollingActionChunkBroker(BasePolicy):
         return {"actions": action}
 
     @override
+    def warmup(self, obs: dict) -> None:
+        """Pay the first inference (JIT compile) before the control loop starts.
+
+        The response is discarded: the real first step sends step 0 with
+        reset_memory again, so the warmup cannot leak into the episode.
+        """
+        if not self._warmup_pending:
+            return
+        self._warmup_pending = False
+        self._inner.infer(obs.copy(), step=0, reset_memory=True)
+
+    @override
     def reset(self) -> None:
         self._chunk: np.ndarray | None = None
         self._offset = 0
         self._step = 0
         self._reset_pending = True
+        self._warmup_pending = True

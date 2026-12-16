@@ -5,15 +5,24 @@ import pytest
 from examples import run_config
 from examples.bi_rebot_b601_memory import main
 
+_VALID = {"format": "sliding-v2", "hist_horizon": 3, "hist_interval": 5, "memory_history": 0}
+
 
 @pytest.mark.parametrize(
     ("metadata", "error"),
     [
         ({}, "missing the memory"),
         ({"memory": None}, "missing the memory"),
-        ({"memory": {"hist_horizon": 3}}, "hist_interval"),
-        ({"memory": {"hist_horizon": 3, "hist_interval": 10}}, "hist_interval"),
-        ({"memory": {"hist_horizon": 0, "hist_interval": 5}}, "hist_horizon"),
+        ({"memory": {**_VALID, "format": "streampi-v1"}}, "format"),
+        ({"memory": {**_VALID, "format": None}}, "format"),
+        ({"memory": {"format": "sliding-v2", "hist_interval": 5, "memory_history": 0}}, "hist_horizon"),
+        ({"memory": {**_VALID, "hist_horizon": 0}}, "hist_horizon"),
+        ({"memory": {**_VALID, "hist_horizon": True}}, "hist_horizon"),
+        ({"memory": {**_VALID, "hist_interval": 10}}, "hist_interval"),
+        ({"memory": {**_VALID, "hist_interval": 5.0}}, "hist_interval"),
+        ({"memory": {"format": "sliding-v2", "hist_horizon": 3, "hist_interval": 5}}, "memory_history"),
+        ({"memory": {**_VALID, "memory_history": -1}}, "memory_history"),
+        ({"memory": {**_VALID, "memory_history": True}}, "memory_history"),
     ],
 )
 def test_startup_rejects_incompatible_metadata_before_robot_connect(monkeypatch, metadata, error):
@@ -31,9 +40,18 @@ def test_startup_rejects_incompatible_metadata_before_robot_connect(monkeypatch,
 
 
 @pytest.mark.parametrize("hist_horizon", [1, 3])
-def test_accepts_matching_memory_metadata(hist_horizon):
+@pytest.mark.parametrize("memory_history", [0, 36])
+def test_accepts_matching_memory_metadata(hist_horizon, memory_history):
     main.validate_server_memory(
-        {"memory": {"format": "streampi-v1", "hist_horizon": hist_horizon, "hist_interval": 5}}, replan_steps=5
+        {
+            "memory": {
+                "format": "sliding-v2",
+                "hist_horizon": hist_horizon,
+                "hist_interval": 5,
+                "memory_history": memory_history,
+            }
+        },
+        replan_steps=5,
     )
 
 

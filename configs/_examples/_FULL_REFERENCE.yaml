@@ -59,6 +59,8 @@ model:
   discrete_state_input: null        # null = follow pi05 default; only valid when pi05=true
   enable_training_time_rtc: false   # Real-Time Control fine-tune mode (pi0.5 only)
   max_delay: 10                     # RTC action delay window; ignored if RTC off
+  hist_horizon: 1                   # Sliding window including the current frame. Use >1 with RTC off.
+  memory_history: 0                 # Extra head frames for pi05 training. Positive enables target memory.
 
   # ---- Pi0FASTConfig-specific (uncomment when using Pi0FASTConfig) ----
   # fast_model_tokenizer: null          # optional override; defaults to FASTTokenizer
@@ -90,6 +92,8 @@ data:
     # video_backend: pyav           # optional decoder override (default: LeRobot chooses)
     # use_quantile_norm: false       # auto-true for non-pi0 models; rarely override
     # action_sequence_keys: [actions]
+    # hist_interval: 5                # Control frames per replan for the B601 memory client.
+    # enable_jitter: false            # Keep fixed gaps and align all cameras with state.
     # rlds_data_dir: null            # only relevant for RLDS path
     # action_space: null
     # filter_dict_path: null

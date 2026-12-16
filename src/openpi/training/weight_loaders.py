@@ -50,8 +50,10 @@ class CheckpointWeightLoader(WeightLoader):
     def load(self, params: at.Params) -> at.Params:
         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
-        # Add all missing LoRA weights.
-        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
+        # Initialize the new bank only when fine-tuning a checkpoint without one.
+        # A partially saved bank must still fail the training shape validation.
+        missing = ".*lora.*" if "target_memory" in loaded_params else r".*lora.*|target_memory/.*"
+        return _merge_params(loaded_params, params, missing_regex=missing)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -38,8 +38,15 @@ class Pi0Config(_model.BaseModelConfig):
     max_delay: int = 10  # steps 330ms @ 30fps
     # Number of oldest-to-newest observation units in each training input.
     hist_horizon: int = 1
+    # Additional head-camera observations for training the recurrent target memory.
+    # Zero selects the sliding window alone, with no new parameters.
+    memory_history: int = 0
 
     def __post_init__(self):
+        if self.hist_horizon < 1 or self.memory_history < 0:
+            raise ValueError("hist_horizon must be positive and memory_history non-negative.")
+        if self.memory_history and (not self.pi05 or self.hist_horizon == 1):
+            raise ValueError("Target memory requires pi05 with a multi-frame sliding window.")
         if self.hist_horizon > 1 and self.enable_training_time_rtc:
             raise ValueError("Temporal observation history is incompatible with training-time RTC.")
         if self.max_token_len is None:
@@ -65,6 +72,8 @@ class Pi0Config(_model.BaseModelConfig):
         history_shape = (self.hist_horizon,) if self.hist_horizon > 1 else ()
         image_spec = jax.ShapeDtypeStruct([batch_size, *history_shape, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
         image_mask_spec = jax.ShapeDtypeStruct([batch_size], jnp.bool_)
+        prompt_shape = [batch_size, *history_shape, self.max_token_len]
+        memory_shape = [batch_size, self.memory_history]
 
         with at.disable_typechecking():
             observation_spec = _model.Observation(
@@ -79,8 +88,15 @@ class Pi0Config(_model.BaseModelConfig):
                     "right_wrist_0_rgb": image_mask_spec,
                 },
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
-                tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
-                tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
+                tokenized_prompt=jax.ShapeDtypeStruct(prompt_shape, jnp.int32),
+                tokenized_prompt_mask=jax.ShapeDtypeStruct(prompt_shape, bool),
+                history_mask=jax.ShapeDtypeStruct([batch_size, *history_shape], bool) if history_shape else None,
+                memory_images=(
+                    jax.ShapeDtypeStruct([*memory_shape, *_model.IMAGE_RESOLUTION, 3], jnp.float32)
+                    if self.memory_history
+                    else None
+                ),
+                memory_mask=jax.ShapeDtypeStruct(memory_shape, bool) if self.memory_history else None,
             )
         action_spec = jax.ShapeDtypeStruct([batch_size, self.action_horizon, self.action_dim], jnp.float32)
 

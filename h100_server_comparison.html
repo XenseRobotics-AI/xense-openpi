@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H100 服务器仓库与环境对比</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7fb;
+      --panel: #ffffff;
+      --ink: #182230;
+      --muted: #617083;
+      --line: #dfe6ef;
+      --blue: #2457d6;
+      --blue-soft: #edf3ff;
+      --green: #13795b;
+      --green-soft: #eaf8f2;
+      --amber: #985c09;
+      --amber-soft: #fff6e5;
+      --red: #b42318;
+      --red-soft: #fff0ee;
+      --code: #eef2f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: Inter, "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+      line-height: 1.55;
+    }
+    main { max-width: 1320px; margin: 0 auto; padding: 34px; }
+    header { margin-bottom: 24px; }
+    h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 16px; font-size: 20px; }
+    h3 { margin: 20px 0 8px; font-size: 15px; }
+    p { margin: 8px 0; }
+    .subtitle { color: var(--muted); }
+    .verdict {
+      margin-top: 18px;
+      padding: 16px 18px;
+      border-left: 4px solid var(--red);
+      border-radius: 8px;
+      background: var(--red-soft);
+      font-size: 17px;
+      font-weight: 650;
+    }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 22px;
+      box-shadow: 0 3px 14px rgba(25, 42, 70, 0.04);
+    }
+    .panel.wide { grid-column: 1 / -1; }
+    .badge {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 3px 10px;
+      margin: 2px 4px 2px 0;
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--blue-soft);
+      color: var(--blue);
+    }
+    .badge.same { background: var(--green-soft); color: var(--green); }
+    .badge.diff { background: var(--amber-soft); color: var(--amber); }
+    .metric-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 12px 0 18px; }
+    .metric { padding: 12px; border-radius: 10px; background: #f7f9fc; text-align: center; }
+    .metric strong { display: block; font-size: 25px; line-height: 1.2; }
+    .metric span { color: var(--muted); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); background: #f8fafc; font-weight: 650; }
+    tr:last-child td { border-bottom: 0; }
+    code {
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: var(--code);
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      font-size: 0.9em;
+      overflow-wrap: anywhere;
+    }
+    ul { margin: 8px 0; padding-left: 20px; }
+    li { margin: 5px 0; }
+    details { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+    summary { cursor: pointer; color: var(--blue); font-weight: 650; }
+    .file-list { columns: 2; column-gap: 24px; }
+    .file-list li { break-inside: avoid; }
+    .note { color: var(--muted); font-size: 12px; margin-top: 16px; }
+    .good { color: var(--green); font-weight: 650; }
+    .warn { color: var(--red); font-weight: 650; }
+    .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 850px) {
+      main { padding: 18px; }
+      .grid, .columns { grid-template-columns: 1fr; }
+      .metric-row { grid-template-columns: repeat(2, 1fr); }
+      .file-list { columns: 1; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>H100-hu 与 H100-yang 对比报告</h1>
+    <p class="subtitle">通过 SSH 对目标仓库、Conda 环境、关键库导入及 GPU 运行时进行只读检查。</p>
+    <div class="verdict">结论：Git 基线相同，核心训练运行时一致；当前工作区和完整依赖环境不一致。</div>
+  </header>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>1. 仓库版本与工作区</h2>
+      <span class="badge same">同一分支</span>
+      <span class="badge same">同一提交</span>
+      <span class="badge diff">工作区不同</span>
+      <p>分支：<code>feat/umi-real-robot-replay</code></p>
+      <p>提交：<code>d7598c4dd08e25f363f51366221b8ba75b2d102a</code></p>
+      <p>提交说明：<code>chore: unify gripper recipes and update training configs</code></p>
+      <table>
+        <thead><tr><th>项目</th><th>H100-hu</th><th>H100-yang</th></tr></thead>
+        <tbody>
+          <tr><td>仓库路径</td><td><code>/root/localstorage/xense-openpi</code></td><td><code>/root/data/xense-openpi</code></td></tr>
+          <tr><td>已跟踪文件改动</td><td class="warn">1 个</td><td class="good">0 个</td></tr>
+          <tr><td>未忽略的新文件</td><td class="warn">10 个</td><td class="warn">1 个</td></tr>
+        </tbody>
+      </table>
+      <h3>H100-hu 的已跟踪文件改动</h3>
+      <p><code>configs/_examples/pi05_base_bi_flexiv_optical_module_rtc_1210_h100.yaml</code> 中仅有一行变化：<code>dataset_root</code> 被注释。H100-yang 对此文件没有未提交修改。</p>
+      <details>
+        <summary>查看新文件清单</summary>
+        <h3>H100-hu（10 个，均位于 configs/_examples/）</h3>
+        <ul class="file-list">
+          <li><code>pi05_base_bi_flexiv_earbuds_case_insertion_teleop_rtc_1124_h100.yaml</code></li>
+          <li><code>pi05_base_bi_flexiv_module_insertion_rtc_1109_h100.yaml</code></li>
+          <li><code>pi05_base_bi_flexiv_newbalance_shoe_insole_retrieval_and_packing_1103_h100.yaml</code></li>
+          <li><code>pi05_base_bi_flexiv_pack_iphone_box_rtc_1119_h100.yaml</code></li>
+          <li><code>pi05_base_bi_flexiv_strap_tape_1201_h100.yaml</code></li>
+          <li><code>pi05_base_bi_flexiv_whiteboard_inspect_rtc_1209_h100.yaml</code></li>
+          <li><code>pi05_base_bi_rebot_09_assemble_keycaps_rtc_1111_h100.yaml</code></li>
+          <li><code>pi05_base_dobot_nova5_loreal_returns_sorting_rtc_1021_h100.yaml</code></li>
+          <li><code>pi05_base_rebot_b601_grass_lift_1212_h100.yaml</code></li>
+          <li><code>pi05_base_xtac_umi_g1_pick_place_fwd04_1213_h100.yaml</code></li>
+        </ul>
+        <h3>H100-yang（1 个，位于 configs/_examples/）</h3>
+        <ul><li><code>pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_head_1211_h100.yaml</code></li></ul>
+      </details>
+    </section>
+
+    <section class="panel">
+      <h2>2. 核心运行时与硬件</h2>
+      <span class="badge same">关键库版本一致</span>
+      <span class="badge same">导入成功</span>
+      <span class="badge same">CUDA 可用</span>
+      <table>
+        <thead><tr><th>组件</th><th>两台服务器共同版本</th></tr></thead>
+        <tbody>
+          <tr><td>Python</td><td>3.12.13</td></tr>
+          <tr><td>PyTorch</td><td>2.10.0+cu128</td></tr>
+          <tr><td>torchvision</td><td>0.25.0+cu128</td></tr>
+          <tr><td>Transformers</td><td>5.5.4</td></tr>
+          <tr><td>JAX / jaxlib</td><td>0.5.3 / 0.5.3</td></tr>
+          <tr><td>Flax</td><td>0.10.2</td></tr>
+          <tr><td>NumPy / SciPy</td><td>2.2.6 / 1.18.1</td></tr>
+          <tr><td>OpenCV / LeRobot</td><td>4.12.0 / 0.5.1</td></tr>
+          <tr><td>PyTorch CUDA / cuDNN</td><td>12.8 / 9.10.2</td></tr>
+        </tbody>
+      </table>
+      <h3>GPU</h3>
+      <p>两边均为 <strong>8 × NVIDIA H100 80GB HBM3</strong>，驱动均为 <code>580.65.06</code>。PyTorch 均识别 8 张卡，JAX 均显示 <code>cuda:0</code> 至 <code>cuda:7</code>。</p>
+      <h3>系统内核</h3>
+      <p>H100-hu：<code>5.15.0-181-generic</code><br>H100-yang：<code>5.15.0-164-generic</code></p>
+    </section>
+
+    <section class="panel wide">
+      <h2>3. Conda 完整依赖差异</h2>
+      <p>比较环境：H100-hu 的 <code>hb-openpi</code> 与 H100-yang 的 <code>lerobot-xense</code>。</p>
+      <div class="metric-row">
+        <div class="metric"><strong>546 / 540</strong><span>两边 Conda 包总数</span></div>
+        <div class="metric"><strong>350</strong><span>共有且版本、构建、渠道一致</span></div>
+        <div class="metric"><strong>127</strong><span>共有包版本不同</span></div>
+        <div class="metric"><strong>11 / 5</strong><span>hu 独有 / yang 独有</span></div>
+      </div>
+      <p>两边共有 535 个包；除上述 127 个版本差异外，还有 58 个包版本相同但构建号或渠道不同。</p>
+      <div class="columns">
+        <div>
+          <h3>值得优先关注的版本差异</h3>
+          <table>
+            <thead><tr><th>包</th><th>H100-hu</th><th>H100-yang</th></tr></thead>
+            <tbody>
+              <tr><td>ml-dtypes</td><td>0.6.0</td><td>0.7.0</td></tr>
+              <tr><td>optax</td><td>0.2.8</td><td>0.2.9</td></tr>
+              <tr><td>etils</td><td>1.14.0</td><td>1.15.0</td></tr>
+              <tr><td>numpydantic</td><td>1.10.0</td><td>2.0.1</td></tr>
+              <tr><td>pydantic / core</td><td>2.13.5 / 2.46.5</td><td>2.14.4 / 2.50.5</td></tr>
+              <tr><td>protobuf</td><td>6.33.6</td><td>7.37.0</td></tr>
+              <tr><td>pyarrow</td><td>25.0.1</td><td>26.0.1</td></tr>
+              <tr><td>pandas / polars</td><td>3.0.6 / 1.44.2</td><td>3.1.2 / 2.2.0</td></tr>
+              <tr><td>huggingface-hub</td><td>1.32.0</td><td>1.33.0</td></tr>
+              <tr><td>omegaconf</td><td>2.3.1</td><td>2.4.0</td></tr>
+              <tr><td>pyrealsense2</td><td>2.58.4.10922</td><td>2.59.2.11152</td></tr>
+              <tr><td>wandb</td><td>0.24.2</td><td>0.31.3</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <h3>仅 H100-hu 安装（11 个）</h3>
+          <p><code>accelerate 1.15.0</code>、<code>antlr4-python3-runtime 4.9.3</code>、<code>cloudpickle 3.1.2</code>、<code>diffusers 0.35.2</code>、<code>farama-notifications 0.0.6</code>、<code>gitdb 4.0.12</code>、<code>gitpython 3.2.0</code>、<code>gymnasium 1.4.0</code>、<code>opentelemetry-exporter-otlp-proto-http 1.44.0</code>、<code>sentry-sdk 2.71.0</code>、<code>smmap 5.0.3</code></p>
+          <h3>仅 H100-yang 安装（5 个）</h3>
+          <p><code>cwevals 0.0.1b3</code>、<code>defusedxml 0.7.1</code>、<code>distro 1.9.0</code>、<code>python-tzdata 2026.6</code>、<code>sniffio 1.3.1</code></p>
+          <h3>结果解读</h3>
+          <p>如果目标只是确认当前核心训练栈是否一致，主要框架和 GPU 栈相同。如果目标是让两个环境可完全复现，需要先统一上述依赖版本以及各自的本地配置文件。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel wide">
+      <h2>4. 连接信息与检查范围</h2>
+      <p>本机 SSH 配置中的主机别名区分大小写，可使用 <code>ssh H100-hu</code> 和 <code>ssh H100-yang</code> 连接。</p>
+      <p>已确认主机名分别为 <code>cs-76d36-a14d7-server</code> 和 <code>cs-cbc8b-916a3-server</code>。</p>
+      <p class="note">仓库比较基于 Git 提交、已跟踪文件改动和未忽略的新文件。环境比较基于 Conda 包名、版本、构建号与渠道；关键库另外执行了实际导入和 CUDA 设备检查。服务器上的代码、配置与依赖均未修改。</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

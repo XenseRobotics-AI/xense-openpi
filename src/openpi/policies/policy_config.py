@@ -12,6 +12,36 @@ from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
 import openpi.transforms as transforms
 
+# Advertised in the policy metadata; clients refuse other values because the
+# episode contract (no periodic reset, server-side episode enforcement) differs.
+MEMORY_FORMAT = "sliding-v2"
+
+
+def _has_top_level_key(params: Any, key: str) -> bool:
+    keys = getattr(params, "keys", None)
+    if keys is None:
+        raise ValueError("Restored params must be a mapping to verify target_memory parameters")
+    return key in keys()
+
+
+def _validate_target_memory_params(params: Any, memory_history: int) -> None:
+    """Refuse checkpoints whose target-memory weights disagree with the config.
+
+    Loading such a checkpoint would either silently drop trained memory weights or
+    serve uninitialized ones; both change what the policy does on the robot.
+    """
+    has_target_memory = _has_top_level_key(params, "target_memory")
+    if has_target_memory and not memory_history:
+        raise ValueError(
+            "Checkpoint has target_memory parameters but the model config sets memory_history=0; "
+            "refusing to silently drop trained memory weights"
+        )
+    if memory_history and not has_target_memory:
+        raise ValueError(
+            f"Model config sets memory_history={memory_history} but the checkpoint has no target_memory "
+            "parameters; refusing to serve with uninitialized memory"
+        )
+
 
 def create_trained_policy(
     train_config: _config.TrainConfig,
@@ -49,6 +79,7 @@ def create_trained_policy(
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
     hist_horizon = getattr(train_config.model, "hist_horizon", 1)
+    memory_history = getattr(train_config.model, "memory_history", 0)
     if is_pytorch and hist_horizon > 1:
         raise ValueError("Memory inference requires a JAX model")
 
@@ -57,7 +88,9 @@ def create_trained_policy(
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
-        model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
+        params = _model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16)
+        _validate_target_memory_params(params, memory_history)
+        model = train_config.model.load(params)
     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
     if norm_stats is None:
         # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
@@ -77,9 +110,10 @@ def create_trained_policy(
 
     metadata = dict(train_config.policy_metadata or {})
     metadata["memory"] = {
-        "format": "streampi-v1",
+        "format": MEMORY_FORMAT,
         "hist_horizon": hist_horizon,
         "hist_interval": getattr(data_config, "hist_interval", 1),
+        "memory_history": memory_history,
     }
 
     return _policy.Policy(

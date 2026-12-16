@@ -60,10 +60,14 @@ class BiEliteInputs(transforms.DataTransformFn):
     """Inputs for the bi elite policy.
 
     Expected inputs:
-    - images: dict[name, img] where img is [channel, height, width]. name must be in EXPECTED_CAMERAS.
-      head is required; a missing wrist camera is replaced with a black image and image_mask=False.
-    - state: [20], per-side-grouped (see module docstring).
+    - images: dict[name, img] where img is [channel, height, width], or [units, channel, height, width]
+      for observation history. name must be in EXPECTED_CAMERAS. head is required; a missing wrist
+      camera is replaced with a black image and image_mask=False.
+    - state: [20] or [units, 20], per-side-grouped (see module docstring).
     - actions: [action_horizon, 20], same order as state.
+    - memory_head: optional [memory_units, channel, height, width] head frames from before the
+      history window, passed on as "memory_images" without entering the window.
+    - history_mask / memory_mask: optional per-unit validity flags, passed through unchanged.
     """
 
     EXPECTED_CAMERAS: ClassVar[tuple[str, ...]] = ("head", "left_wrist", "right_wrist")
@@ -91,6 +95,12 @@ class BiEliteInputs(transforms.DataTransformFn):
             "image_mask": image_masks,
             "state": np.asarray(data["state"]),
         }
+
+        if (memory_head := data.get(transforms.MEMORY_HEAD_KEY)) is not None:
+            inputs[transforms.MEMORY_IMAGES_KEY] = _convert_image(memory_head)
+        for mask_key in (transforms.HISTORY_MASK_KEY, transforms.MEMORY_MASK_KEY):
+            if mask_key in data:
+                inputs[mask_key] = np.asarray(data[mask_key], dtype=bool)
 
         # Actions are only available during training.
         if "actions" in data:

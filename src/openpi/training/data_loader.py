@@ -260,6 +260,16 @@ def _repack_source_keys(data_config: _config.DataConfig) -> set[str]:
     }
 
 
+def _repack_source(data_config: _config.DataConfig, destination: str) -> str | None:
+    """Dataset column a repack transform reads for a destination such as `images/head` or `state`."""
+    for transform in data_config.repack_transforms.inputs:
+        if isinstance(transform, _transforms.RepackTransform):
+            source = _transforms.flatten_dict(transform.structure).get(destination)
+            if isinstance(source, str):
+                return source
+    return None
+
+
 def _resolve_decode_video_keys(data_config: _config.DataConfig, video_keys: Sequence[str]) -> frozenset[str]:
     """Decide which video streams to decode, and fail loudly on a config that needs more."""
     if data_config.tactile:
@@ -292,8 +302,11 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     hist_horizon = getattr(model_config, "hist_horizon", 1)
+    memory_history = getattr(model_config, "memory_history", 0)
     if hist_horizon > 1 and data_config.tactile:
         raise ValueError("Image history does not support tactile streams. Set `tactile: false` or `hist_horizon: 1`.")
+    if memory_history and hist_horizon <= 1:
+        raise ValueError("memory_history needs hist_horizon > 1: the memory frames come before the window.")
 
     dataset_root = _config.resolve_dataset_root(data_config)
     logging.info(f"LeRobot dataset {repo_id!r}: root={dataset_root or '<LeRobot default cache>'}")
@@ -306,7 +319,16 @@ def create_torch_dataset(
 
     history_transform = None
     if hist_horizon > 1:
-        history_keys = data_config.hist_sequence_keys or tuple(key for key in video_keys if key in decode_video_keys)
+        if data_config.hist_sequence_keys:
+            history_keys = tuple(data_config.hist_sequence_keys)
+        else:
+            # Every decoded camera plus the robot state, so that one unit is one dataset frame.
+            history_keys = tuple(key for key in video_keys if key in decode_video_keys)
+            if (state_key := _repack_source(data_config, "state")) is not None:
+                features = getattr(dataset_meta, "features", None)
+                if features and state_key not in features:
+                    raise ValueError(f"Image history needs the state column {state_key!r}, which the dataset lacks.")
+                history_keys = (*history_keys, state_key)
         if not history_keys:
             raise ValueError(
                 "Set `hist_sequence_keys` to use image history with a dataset that decodes no video streams."
@@ -318,15 +340,36 @@ def create_torch_dataset(
         if data_config.hist_interval < 1:
             raise ValueError("`hist_interval` must be positive for image history.")
 
-        first_frame = -(hist_horizon - 1) * data_config.hist_interval
-        history_timestamps = [t / dataset_meta.fps for t in range(first_frame, 1)]
-        delta_timestamps.update(dict.fromkeys(history_keys, history_timestamps))
+        memory_key = None
+        if memory_history:
+            memory_key = _repack_source(data_config, "images/head")
+            if memory_key is None:
+                raise ValueError("memory_history needs a repack entry that maps `images/head` to a dataset key.")
+            if memory_key not in history_keys:
+                raise ValueError(
+                    f"memory_history needs the head stream {memory_key!r} among the history keys {history_keys}."
+                )
+
+        # Only the head camera requests frames before the sliding window.
+        memory_offsets, window_offsets = _transforms.temporal_frame_offsets(
+            hist_interval=data_config.hist_interval,
+            hist_horizon=hist_horizon,
+            jitter_range=data_config.jitter_range,
+            enable_jitter=data_config.enable_jitter,
+            memory_history=memory_history,
+        )
+        for key in history_keys:
+            offsets = memory_offsets + window_offsets if key == memory_key else window_offsets
+            delta_timestamps[key] = [offset / dataset_meta.fps for offset in offsets]
+
         history_transform = _transforms.TemporalJitter(
             jitter_range=data_config.jitter_range,
             hist_interval=data_config.hist_interval,
             hist_horizon=hist_horizon,
             hist_sequence_keys=history_keys,
             enable_jitter=data_config.enable_jitter,
+            memory_key=memory_key,
+            memory_history=memory_history,
         )
 
     dataset = SelectiveVideoLeRobotDataset(

@@ -1,5 +1,5 @@
 import logging
-from typing import TypedDict, Unpack, override
+from typing import NamedTuple, TypedDict, Unpack, override
 
 import einops
 import flax.nnx as nnx
@@ -9,6 +9,7 @@ import jax.numpy as jnp
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import sliding_window as _sliding
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
@@ -16,10 +17,22 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 
-class _Memory(TypedDict):
-    memory_kv_cache: _gemma.KVCache | None
-    memory_prefix_mask: at.Bool[at.Array, "b s"] | None
-    memory_unit_count: int | at.Int[at.Array, ""]
+class _Memory(TypedDict, total=False):
+    """Fully static streaming state, see `openpi.models.sliding_window.WindowState`."""
+
+    memory_kv_cache: _gemma.KVCache
+    memory_prefix_mask: at.Bool[at.Array, "branches b s"]
+    memory_unit_count: at.Int[at.Array, ""]
+    memory_target_state: object
+
+
+class _UnitEmbeddings(NamedTuple):
+    """Tokens of every observation unit of one observation."""
+
+    tokens: jax.Array  # [b, t, u, d]
+    mask: jax.Array  # [b, t, u]
+    ar_mask: jax.Array  # [u]
+    head_tokens: jax.Array | None  # [b, t, p, d] base_0_rgb tokens, for the target memory
 
 
 def _encode_image_views_as_batch(image_encoder, images):
@@ -116,7 +129,8 @@ class Pi0(_model.BaseModel):
                 dtype_mm=config.dtype,
             )
         )
-        image = next(iter(config.fake_obs().images.values()))
+        images = config.fake_obs().images
+        image = next(iter(images.values()))
         if image.ndim == 5:
             image = image[:, 0]
         img.lazy_init(image, train=False, rngs=rngs)
@@ -138,11 +152,33 @@ class Pi0(_model.BaseModel):
         self._max_delay = config.max_delay
         self._batch_image_views = config.batch_image_views
         self.hist_horizon = config.hist_horizon
+        self.memory_history = config.memory_history
 
-    @at.typecheck
-    def embed_prefix(
-        self, obs: _model.Observation
-    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        # With pool_type="none", SigLIP returns one token per non-overlapping patch.
+        self._embed_dtype = jnp.dtype(config.dtype)
+        self._llm_depth = paligemma_config.depth
+        self._llm_num_kv_heads = paligemma_config.num_kv_heads
+        self._llm_head_dim = paligemma_config.head_dim
+        if self.hist_horizon > 1:
+            patch_h, patch_w = img.module.patch_size
+            self._image_token_count = (image.shape[1] // patch_h) * (image.shape[2] // patch_w)
+            self._unit_len = len(images) * self._image_token_count + self.max_token_len
+
+        self.target_memory = None
+        if config.memory_history > 0:
+            from openpi.models import target_memory as _target_memory
+
+            self.target_memory = _target_memory.TargetMemory(
+                paligemma_config.width, action_expert_config.width, rngs=rngs
+            )
+
+    def _embed_units(self, obs: _model.Observation) -> _UnitEmbeddings:
+        """Embeds every unit of one observation, encoding all views of all units once.
+
+        Supports a shared prompt `[b, l]` as well as one prompt per unit
+        `[b, t, l]`, and masks whole units through `observation.history_mask`
+        (`[b, t]`).
+        """
         images = obs.images
         first_image = next(iter(images.values()), None)
         batch_size = obs.state.shape[0]
@@ -153,6 +189,7 @@ class Pi0(_model.BaseModel):
 
         input_mask = []
         tokens = []
+        head_tokens = None
         batched_image_tokens = (
             _encode_image_views_as_batch(self.PaliGemma.img, images) if self._batch_image_views else None
         )
@@ -162,6 +199,9 @@ class Pi0(_model.BaseModel):
             else:
                 image_tokens = batched_image_tokens[name]
 
+            if name == _model.IMAGE_KEYS[0]:
+                # Head-camera tokens feed the recurrent target memory.
+                head_tokens = image_tokens.reshape((batch_size, unit_count, *image_tokens.shape[1:]))
             tokens.append(image_tokens)
             input_mask.append(
                 einops.repeat(
@@ -172,28 +212,64 @@ class Pi0(_model.BaseModel):
                 )
             )
 
-        # Each unit contains all camera views followed by the same prompt.
+        # Each unit contains all camera views followed by its own (or the shared) prompt.
         if obs.tokenized_prompt is not None:
-            tokenized_inputs = self.PaliGemma.llm(obs.tokenized_prompt, method="embed")
+            prompt = obs.tokenized_prompt
             prompt_mask = obs.tokenized_prompt_mask
-            if unit_count > 1:
+            if prompt.ndim == 3:
+                if unit_count == 1:
+                    # Streaming sends one unit at a time: keep the newest frame's prompt.
+                    prompt = prompt[:, -1]
+                    prompt_mask = prompt_mask[:, -1]
+                else:
+                    prompt = prompt.reshape((batch_size * unit_count, prompt.shape[-1]))
+                    prompt_mask = prompt_mask.reshape((batch_size * unit_count, prompt_mask.shape[-1]))
+            tokenized_inputs = self.PaliGemma.llm(prompt, method="embed")
+            if tokenized_inputs.shape[0] == batch_size and unit_count > 1:
                 tokenized_inputs = jnp.repeat(tokenized_inputs, unit_count, axis=0)
                 prompt_mask = jnp.repeat(prompt_mask, unit_count, axis=0)
             tokens.append(tokenized_inputs)
             input_mask.append(prompt_mask)
-        tokens = jnp.concatenate(tokens, axis=1)
-        input_mask = jnp.concatenate(input_mask, axis=1)
-        unit_len = tokens.shape[1]
-        prefix_len = unit_count * unit_len
+
+        width = tokens[-1].shape[-1]
+        unit_len = sum(token.shape[1] for token in tokens)
+        unit_tokens = jnp.concatenate(tokens, axis=1).reshape((batch_size, unit_count, unit_len, width))
+        unit_mask = jnp.concatenate(input_mask, axis=1).reshape((batch_size, unit_count, unit_len))
+
+        history_mask = obs.history_mask
+        if history_mask is not None:
+            unit_mask = unit_mask & jnp.reshape(history_mask, (batch_size, unit_count))[..., None]
+
         if self.hist_horizon > 1:
-            ar_mask = jnp.tile(jnp.arange(unit_len) == 0, unit_count)
+            ar_mask = jnp.arange(unit_len) == 0
         else:
-            ar_mask = jnp.zeros(prefix_len, dtype=jnp.bool_)
+            ar_mask = jnp.zeros(unit_len, dtype=jnp.bool_)
+        return _UnitEmbeddings(unit_tokens, unit_mask, ar_mask, head_tokens)
+
+    @staticmethod
+    def _flatten_units(units: _UnitEmbeddings) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Flattens unit embeddings into the prefix sequence expected by the LLM."""
+        batch_size, unit_count, unit_len, width = units.tokens.shape
+        prefix_len = unit_count * unit_len
         return (
-            tokens.reshape((batch_size, prefix_len, tokens.shape[-1])),
-            input_mask.reshape((batch_size, prefix_len)),
-            ar_mask,
+            units.tokens.reshape((batch_size, prefix_len, width)),
+            units.mask.reshape((batch_size, prefix_len)),
+            jnp.tile(units.ar_mask, unit_count),
         )
+
+    @at.typecheck
+    def embed_prefix(
+        self, obs: _model.Observation
+    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        return self._flatten_units(self._embed_units(obs))
+
+    def _embed_current_unit(self, obs: _model.Observation) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """Embeds the single newest unit of a streaming observation."""
+        units = self._embed_units(obs)
+        if units.tokens.shape[1] != 1:
+            raise ValueError("Memory sampling expects exactly one observation unit per call.")
+        head_tokens = None if units.head_tokens is None else units.head_tokens[:, 0]
+        return units.tokens[:, 0], units.mask[:, 0], head_tokens
 
     @at.typecheck
     def embed_suffix(
@@ -201,6 +277,8 @@ class Pi0(_model.BaseModel):
         obs: _model.Observation,
         noisy_actions: _model.Actions,
         timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
+        *,
+        memory_residual: at.Float[at.Array, "b 1 emb"] | None = None,
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -251,6 +329,9 @@ class Pi0(_model.BaseModel):
             action_time_tokens = self.action_time_mlp_out(action_time_tokens)
             action_expert_tokens = action_time_tokens
             adarms_cond = None
+        if memory_residual is not None:
+            # Residual read from the target memory state of the current frame.
+            action_expert_tokens = action_expert_tokens + memory_residual.astype(action_expert_tokens.dtype)
         tokens.append(action_expert_tokens)
         input_mask.append(jnp.ones(action_expert_tokens.shape[:2], dtype=jnp.bool_))
         # image/language/state inputs do not attend to action tokens
@@ -298,12 +379,22 @@ class Pi0(_model.BaseModel):
         u_t = noise - actions
 
         # one big forward pass of prefix + suffix at once
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+        units = self._embed_units(observation)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self._flatten_units(units)
+        unit_count, unit_len = units.tokens.shape[1:3]
         if self.hist_horizon > 1:
-            unit_len = prefix_mask.shape[1] // self.hist_horizon
             masked_units = jax.random.randint(mask_rng, (), 0, self.hist_horizon)
             prefix_mask = prefix_mask & (jnp.arange(prefix_mask.shape[1]) >= masked_units * unit_len)
+            # The target memory sees the real frames: the random prefix dropout above only
+            # shortens the simulated window and must not interrupt the head-frame stream.
+        memory_residual = None
+        if self.target_memory is not None:
+            # Pre-write frames first, then the window frames, in time order.
+            unit_valid = self._head_validity(observation, unit_count)
+            memory_residual = self.target_memory.read(self._training_target_memory(observation, units, unit_valid))
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, x_t, time, memory_residual=memory_residual
+        )
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
@@ -383,18 +474,92 @@ class Pi0(_model.BaseModel):
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
         # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        units = self._embed_units(observation)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self._flatten_units(units)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
-        return self._denoise_actions(observation, noise, num_steps, prefix_mask, kv_cache)
+        memory_residual = None
+        if self.target_memory is not None:
+            # Offline replay includes the earlier head frames when supplied.
+            unit_valid = self._head_validity(observation, units.tokens.shape[1])
+            memory_residual = self.target_memory.read(self._training_target_memory(observation, units, unit_valid))
+        return self._denoise_actions(
+            observation, noise, num_steps, prefix_mask, kv_cache, memory_residual=memory_residual
+        )
 
-    def reset_memory(self, memory: _Memory) -> _Memory:
-        """Clear and return memory for the next observation unit."""
-        memory["memory_kv_cache"] = None
-        memory["memory_prefix_mask"] = None
-        memory["memory_unit_count"] = 0
+    def _window_spec(self, unit_len: int | None = None) -> _sliding.WindowSpec:
+        return _sliding.WindowSpec(self.hist_horizon, self._unit_len if unit_len is None else unit_len)
+
+    def init_memory(self, batch_size: int, *, unit_len: int | None = None) -> _Memory:
+        """Returns a fully static, empty streaming memory.
+
+        Every leaf is an array with a shape fixed for the whole episode, so one
+        compiled trace serves every step of every episode. Policies call this on
+        every reset instead of clearing the window periodically.
+        """
+        state = _sliding.init_state(
+            self._window_spec(unit_len),
+            depth=self._llm_depth,
+            batch_size=batch_size,
+            num_kv_heads=self._llm_num_kv_heads,
+            head_dim=self._llm_head_dim,
+            dtype=self._embed_dtype,
+        )
+        memory: _Memory = {
+            "memory_kv_cache": state.kv_cache,
+            "memory_prefix_mask": state.prefix_mask,
+            "memory_unit_count": state.unit_count,
+        }
+        if self.target_memory is not None:
+            memory["memory_target_state"] = self.target_memory.init_state(batch_size)
+        # Orbax restores replicated NamedSharding even on a single GPU. Match it
+        # here or the first returned cache triggers another compilation at step 1.
+        kernel = self.action_out_proj.kernel.value
+        if (
+            isinstance(kernel, jax.Array)
+            and not isinstance(kernel, jax.core.Tracer)
+            and kernel.committed
+            and kernel.sharding.is_fully_replicated
+        ):
+            return jax.device_put(memory, kernel.sharding)
         return memory
+
+    def _target_memory_update(self, state, head_tokens: jax.Array, valid: jax.Array) -> tuple[object, jax.Array]:
+        """Updates the recurrent target memory once for one frame and reads it."""
+        if head_tokens is None:
+            raise ValueError("Target memory requires the head camera (base_0_rgb) tokens.")
+        new_state = self.target_memory.update(state, head_tokens, valid)
+        return new_state, self.target_memory.read(new_state)
+
+    def _head_validity(self, observation: _model.Observation, unit_count: int) -> jax.Array:
+        """Per-unit validity of the head camera: [b, t]."""
+        batch_size = observation.state.shape[0]
+        valid = jnp.reshape(observation.image_masks[_model.IMAGE_KEYS[0]], (batch_size, 1))
+        valid = jnp.broadcast_to(valid, (batch_size, unit_count))
+        history_mask = observation.history_mask
+        if history_mask is not None:
+            valid = valid & jnp.reshape(history_mask, (batch_size, unit_count))
+        return valid
+
+    def _encode_head_images(self, images: jax.Array) -> jax.Array:
+        """SigLIP-encodes head-camera frames only: [b, k, h, w, c] -> [b, k, p, d]."""
+        batch_size, frames = images.shape[:2]
+        flat = images.reshape((batch_size * frames, *images.shape[2:]))
+        tokens, _ = self.PaliGemma.img(flat, train=False)
+        tokens = tokens.reshape((batch_size, frames, *tokens.shape[1:]))
+        # Pre-write frames are older than the window: no LLM, no encoder gradient.
+        return jax.lax.stop_gradient(tokens)
+
+    def _training_target_memory(self, observation: _model.Observation, units: _UnitEmbeddings, valid: jax.Array):
+        """Target memory state after the pre-write frames and the window frames, in time order."""
+        batch_size = units.tokens.shape[0]
+        state = self.target_memory.init_state(batch_size)
+        memory_images = observation.memory_images
+        memory_mask = observation.memory_mask
+        if memory_images is not None and memory_mask is not None:
+            state = self.target_memory.scan(state, self._encode_head_images(memory_images), memory_mask)
+        return self.target_memory.scan(state, units.head_tokens, valid)
 
     def sample_actions_with_memory(
         self,
@@ -405,41 +570,64 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> tuple[_model.Actions, _Memory]:
-        """Append one observation unit to the cached prefix and sample actions."""
+        """Extends the sliding window by one unit and samples from the full window.
+
+        The three current camera views are encoded once and shared by every
+        staggered-start branch, which are extended in a single batched LLM call.
+        """
         if any(image.ndim != 4 for image in observation.images.values()):
             raise ValueError("Memory sampling expects one image per camera with shape (b, H, W, C).")
 
         observation = _model.preprocess_observation(None, observation, train=False)
+        batch_size = observation.state.shape[0]
         if noise is None:
-            noise = jax.random.normal(rng, (observation.state.shape[0], self.action_horizon, self.action_dim))
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        prefix_tokens, unit_mask, unit_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(unit_mask, unit_ar_mask)
-        prefix_mask = unit_mask
-        memory_prefix_mask = memory["memory_prefix_mask"]
-        if memory_prefix_mask is not None:
-            cached_attn_mask = einops.repeat(memory_prefix_mask, "b p -> b s p", s=unit_mask.shape[1])
-            prefix_attn_mask = jnp.concatenate([cached_attn_mask, prefix_attn_mask], axis=-1)
-            prefix_mask = jnp.concatenate([memory_prefix_mask, unit_mask], axis=-1)
-        positions = (jnp.cumsum(prefix_mask, axis=1) - 1)[:, -unit_mask.shape[1] :]
-        _, kv_cache = self.PaliGemma.llm(
-            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions, kv_cache=memory["memory_kv_cache"]
+        unit_tokens, unit_mask, head_tokens = self._embed_current_unit(observation)
+        spec = self._window_spec(unit_tokens.shape[1])
+        stored_capacity = memory["memory_prefix_mask"].shape[-1]
+        if stored_capacity != spec.capacity:
+            raise ValueError(
+                f"Memory was initialised for unit length {stored_capacity // max(spec.branch_count, 1)}, "
+                f"got a unit with {unit_tokens.shape[1]} tokens."
+            )
+        state = _sliding.WindowState(
+            memory["memory_kv_cache"], memory["memory_prefix_mask"], memory["memory_unit_count"]
         )
-        new_memory = {
-            "memory_kv_cache": kv_cache,
-            "memory_prefix_mask": prefix_mask,
-            "memory_unit_count": memory["memory_unit_count"] + 1,
-        }
-        return self._denoise_actions(observation, noise, num_steps, prefix_mask, kv_cache), new_memory
+        extension = _sliding.extension_inputs(spec, state, unit_tokens, unit_mask)
+        _, extended_kv_cache = self.PaliGemma.llm(
+            [extension.tokens, None],
+            mask=extension.attn_mask,
+            positions=extension.positions,
+            kv_cache=extension.kv_cache,
+        )
+        new_state, denoise_cache, denoise_mask = _sliding.commit(spec, state, extended_kv_cache, extension.prefix_mask)
 
-    def _denoise_actions(self, observation, noise, num_steps, prefix_mask, kv_cache):
+        new_memory: _Memory = {
+            "memory_kv_cache": new_state.kv_cache,
+            "memory_prefix_mask": new_state.prefix_mask,
+            "memory_unit_count": new_state.unit_count,
+        }
+        memory_residual = None
+        if self.target_memory is not None:
+            # One update per frame, before denoising; every denoising step reads it.
+            target_state, memory_residual = self._target_memory_update(
+                memory["memory_target_state"], head_tokens, self._head_validity(observation, 1)[:, 0]
+            )
+            new_memory["memory_target_state"] = target_state
+        actions = self._denoise_actions(
+            observation, noise, num_steps, denoise_mask, denoise_cache, memory_residual=memory_residual
+        )
+        return actions, new_memory
+
+    def _denoise_actions(self, observation, noise, num_steps, prefix_mask, kv_cache, memory_residual=None):
         # Integrate from noise at t=1 to the target distribution at t=0.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
 
         def get_v_t(x_t, time, obs):  # equivalent to denoise_step in PyTorch
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                obs, x_t, jnp.broadcast_to(time, batch_size)
+                obs, x_t, jnp.broadcast_to(time, batch_size), memory_residual=memory_residual
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other

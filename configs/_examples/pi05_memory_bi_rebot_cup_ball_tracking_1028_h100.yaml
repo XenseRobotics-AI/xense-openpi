@@ -1,0 +1,42 @@
+lr_schedule:
+  type: CosineDecaySchedule
+  warmup_steps: 1000
+  peak_lr: 1.0e-5
+  decay_steps: 40000
+  decay_lr: 1.0e-6
+model:
+  type: Pi0Config
+  # Match the short window used at inference.
+  max_token_len: 128
+  pi05: true
+  discrete_state_input: true
+  hist_horizon: 3
+  # Extra head-camera samples before the sliding window, one per replan.
+  memory_history: 36
+  enable_training_time_rtc: false
+  batch_image_views: true
+weight_loader:
+  type: CheckpointWeightLoader
+  params_path: checkpoints/pi05_stream3_bi_rebot_cup_ball_tracking_1028_h100/59999/params
+ema_decay: null
+data:
+  type: LeRobotBiRebotB601DataConfig
+  assets:
+    assets_dir: checkpoints/pi05_stream3_bi_rebot_cup_ball_tracking_1028_h100/59999/assets
+  repo_id: Xense/Cup_Ball_Tracking_1028
+  use_delta_cartesian_actions: true
+  base_config:
+    prompt_from_task: true
+    tactile: false
+    hist_interval: 5
+    enable_jitter: false
+  default_prompt: Track the swapped cups and lift the one with the ball underneath.
+batch_size: 8
+num_workers: 4
+num_train_steps: 40000
+log_interval: 100
+save_interval: 10000
+keep_period: 10000
+fsdp_devices: 8
+strict_batch_order: false
+project_name: xense-openpi-hubo

@@ -102,7 +102,7 @@ class DataConfig:
     hist_interval: int = 1
     jitter_range: tuple[int, ...] = (-2, -1, 0, 1, 2)
     enable_jitter: bool = False
-    # Raw LeRobot keys. An empty selection uses the decoded video keys.
+    # An empty selection uses the decoded video keys and the repacked state column.
     hist_sequence_keys: Sequence[str] = ()
 
     # If true, will use the LeRobot dataset task to define the prompt.
@@ -550,6 +550,30 @@ class LeRobotTron2DataConfig(LeRobotBiFlexivDataConfig):
     )
 
 
+def _with_history_inputs(repack: _transforms.Group, model_config: _model.BaseModelConfig) -> _transforms.Group:
+    """Let the repack transforms carry the per-unit masks and the pre-window head frames.
+
+    `TemporalJitter` writes them into the raw dataset dict, and repack drops everything its
+    structure does not name, so they have to be added whenever the model asks for history.
+    """
+    extra: dict[str, str] = {}
+    if getattr(model_config, "hist_horizon", 1) > 1:
+        extra[_transforms.HISTORY_MASK_KEY] = _transforms.HISTORY_MASK_KEY
+    if getattr(model_config, "memory_history", 0) > 0:
+        extra[_transforms.MEMORY_HEAD_KEY] = _transforms.MEMORY_HEAD_KEY
+        extra[_transforms.MEMORY_MASK_KEY] = _transforms.MEMORY_MASK_KEY
+    if not extra:
+        return repack
+
+    inputs = [
+        dataclasses.replace(transform, structure={**transform.structure, **extra})
+        if isinstance(transform, _transforms.RepackTransform) and isinstance(transform.structure, dict)
+        else transform
+        for transform in repack.inputs
+    ]
+    return _transforms.Group(inputs=inputs, outputs=repack.outputs)
+
+
 @dataclasses.dataclass(frozen=True)
 class LeRobotBiEliteDataConfig(DataConfigFactory):
     """
@@ -588,21 +612,24 @@ class LeRobotBiEliteDataConfig(DataConfigFactory):
 
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
-            repack_transforms=_transforms.Group(
-                inputs=[
-                    _transforms.RepackTransform(
-                        {
-                            "images": {
-                                "head": "observation.images.head",
-                                "left_wrist": "observation.images.left_wrist",
-                                "right_wrist": "observation.images.right_wrist",
-                            },
-                            "state": "observation.state",
-                            "actions": "action",
-                            "prompt": "task",
-                        }
-                    )
-                ]
+            repack_transforms=_with_history_inputs(
+                _transforms.Group(
+                    inputs=[
+                        _transforms.RepackTransform(
+                            {
+                                "images": {
+                                    "head": "observation.images.head",
+                                    "left_wrist": "observation.images.left_wrist",
+                                    "right_wrist": "observation.images.right_wrist",
+                                },
+                                "state": "observation.state",
+                                "actions": "action",
+                                "prompt": "task",
+                            }
+                        )
+                    ]
+                ),
+                model_config,
             ),
             data_transforms=data_transforms,
             model_transforms=ModelTransformFactory(default_prompt=self.default_prompt)(model_config),
@@ -648,7 +675,7 @@ class LeRobotBiRebotB601DataConfig(LeRobotBiEliteDataConfig):
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         return dataclasses.replace(
             super().create(assets_dirs, model_config),
-            repack_transforms=self.repack_transforms,
+            repack_transforms=_with_history_inputs(self.repack_transforms, model_config),
         )
 
 

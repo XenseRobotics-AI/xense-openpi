@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H100 双机训练性能监控报告</title>
+  <style>
+    :root {
+      --bg: #f4f7fb; --panel: #fff; --ink: #172231; --muted: #637185;
+      --line: #dfe6ef; --blue: #2457d6; --blue-soft: #edf3ff;
+      --green: #14765a; --green-soft: #e9f8f1; --amber: #925a09;
+      --amber-soft: #fff5e3; --red: #ad2b22; --red-soft: #fff0ed;
+      --code: #eef2f7;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: Inter, "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif; line-height: 1.55; }
+    main { max-width: 1320px; margin: auto; padding: 34px; }
+    h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: -.02em; }
+    h2 { margin: 0 0 15px; font-size: 20px; }
+    h3 { margin: 19px 0 7px; font-size: 15px; }
+    p { margin: 8px 0; }
+    .subtitle, .note { color: var(--muted); }
+    .note { font-size: 12px; margin-top: 15px; }
+    .verdict { margin: 18px 0 24px; padding: 16px 18px; border-left: 4px solid var(--amber); border-radius: 8px; background: var(--amber-soft); font-size: 17px; font-weight: 650; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; box-shadow: 0 3px 14px rgba(25,42,70,.04); }
+    .wide { grid-column: 1 / -1; }
+    .badge { display: inline-block; border-radius: 999px; padding: 3px 10px; margin: 0 4px 7px 0; font-size: 12px; font-weight: 700; color: var(--blue); background: var(--blue-soft); }
+    .badge.good { color: var(--green); background: var(--green-soft); }
+    .badge.warn { color: var(--amber); background: var(--amber-soft); }
+    .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 12px 0 17px; }
+    .metric { background: #f7f9fc; border-radius: 10px; padding: 13px 10px; text-align: center; }
+    .metric strong { display: block; font-size: 24px; line-height: 1.25; }
+    .metric span { color: var(--muted); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); background: #f8fafc; font-weight: 650; }
+    tr:last-child td { border-bottom: 0; }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    code { padding: 2px 5px; border-radius: 4px; background: var(--code); font-family: "SFMono-Regular", Consolas, monospace; font-size: .91em; overflow-wrap: anywhere; }
+    ul { margin: 8px 0; padding-left: 20px; }
+    li { margin: 7px 0; }
+    .good-text { color: var(--green); font-weight: 650; }
+    .warn-text { color: var(--red); font-weight: 650; }
+    .bar-row { display: grid; grid-template-columns: 105px 1fr 85px; gap: 10px; align-items: center; margin: 10px 0; font-size: 13px; }
+    .bar-track { height: 14px; background: #edf1f6; border-radius: 99px; overflow: hidden; }
+    .bar { height: 100%; border-radius: 99px; background: var(--blue); }
+    .bar.yang { background: #d27b18; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+    .callout { padding: 12px 14px; border-radius: 9px; background: var(--blue-soft); margin-top: 12px; }
+    @media (max-width: 850px) {
+      main { padding: 18px; } .grid, .two-col { grid-template-columns: 1fr; }
+      .metrics { grid-template-columns: 1fr; } .bar-row { grid-template-columns: 80px 1fr 70px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>H100-hu 与 H100-yang 训练性能监控</h1>
+    <p class="subtitle">相同数据集、相同训练配置；读取 tmux 日志并定时采样约 18 分钟，覆盖启动及 100→300 步稳定训练区间。</p>
+    <div class="verdict">结论：Yang 明显慢在启动阶段。进入稳定训练后，Yang 步时仅高约 4.0%，两边 GPU 均保持接近 100% 利用率。</div>
+  </header>
+
+  <div class="grid">
+    <section class="panel wide">
+      <h2>1. 稳定训练吞吐：100→300 步</h2>
+      <span class="badge good">两边均完成 300 步</span>
+      <span class="badge">统一墙钟差口径</span>
+      <span class="badge warn">Yang 步时 +4.0%</span>
+      <div class="metrics">
+        <div class="metric"><strong>1.6296 s</strong><span>H100-hu 每步耗时</span></div>
+        <div class="metric"><strong>1.6951 s</strong><span>H100-yang 每步耗时</span></div>
+        <div class="metric"><strong>+4.02%</strong><span>Yang 相对步时增幅</span></div>
+      </div>
+      <table>
+        <thead><tr><th>指标</th><th>H100-hu</th><th>H100-yang</th></tr></thead>
+        <tbody>
+          <tr><td>Step 100 时间</td><td>23:01:40.065</td><td>23:06:50.676</td></tr>
+          <tr><td>Step 300 时间</td><td>23:07:05.978</td><td>23:12:29.699</td></tr>
+          <tr><td>200 步墙钟耗时</td><td>325.913 秒</td><td>339.023 秒</td></tr>
+          <tr><td>平均吞吐</td><td>0.6137 step/s</td><td>0.5899 step/s</td></tr>
+          <tr><td>按 60,000 步简单折算</td><td>约 27.16 小时</td><td>约 28.25 小时</td></tr>
+        </tbody>
+      </table>
+      <p class="note">折算仅用于理解当前速度，不包含后续 checkpoint、波动及其他运行开销。</p>
+    </section>
+
+    <section class="panel">
+      <h2>2. 启动阶段：主要差距来源</h2>
+      <div class="bar-row"><span>Hu worker 启动</span><div class="bar-track"><div class="bar" style="width:63.3%"></div></div><span>307.8 秒</span></div>
+      <div class="bar-row"><span>Yang worker 启动</span><div class="bar-track"><div class="bar yang" style="width:100%"></div></div><span>486.5 秒</span></div>
+      <table>
+        <thead><tr><th>阶段</th><th>H100-hu</th><th>H100-yang</th><th>差异</th></tr></thead>
+        <tbody>
+          <tr><td>DataLoader iter 返回</td><td>307.8 s</td><td>486.5 s</td><td class="warn-text">+58.1%</td></tr>
+          <tr><td>第一个 batch 读取</td><td>57.67 s</td><td>77.75 s</td><td>+34.8%</td></tr>
+          <tr><td>等待首批数据总时长</td><td>372.5 s</td><td>572.4 s</td><td class="warn-text">+199.9 s</td></tr>
+          <tr><td>进程启动到 Step 0</td><td>411.2 s</td><td>628.2 s</td><td class="warn-text">+217.0 s</td></tr>
+          <tr><td>Step 0 dispatch</td><td>9.53 s</td><td>11.76 s</td><td>+2.23 s</td></tr>
+          <tr><td>基础权重恢复</td><td>8.87 s</td><td>8.28 s</td><td>基本相同</td></tr>
+        </tbody>
+      </table>
+      <p>Yang 启动到 Step 0 约 <strong>10 分 28 秒</strong>，Hu 约 <strong>6 分 51 秒</strong>。Yang 启动时间多约 53%，会让同一墙钟时刻的训练进度显得落后很多。</p>
+    </section>
+
+    <section class="panel">
+      <h2>3. DataLoader 诊断</h2>
+      <span class="badge warn">64 个 spawn worker</span>
+      <span class="badge warn">prefetch_factor = 16</span>
+      <ul>
+        <li>两边都配置 <code>num_workers=64</code>、<code>batch_size=256</code>。每个 spawn worker 都要重新导入训练模块，首批数据前还有较长的视频解码等待。</li>
+        <li>进入训练后，两边 <code>next_batch</code> 通常仅 <strong>0.02–0.06 秒</strong>，说明预取赶上后数据加载不是持续瓶颈。</li>
+        <li>数据集均为 100 episodes、331,600 帧，核心 meta 文件 SHA256 相同；PyAV、TorchCodec、FFmpeg、SVT-AV1 版本相同。</li>
+        <li>Hu 的仓库位于本地 ext4；Yang 的仓库位于 CephFS。首次观察时 Hu 页缓存约 918 GiB，Yang 约 154 GiB，存储与冷缓存是启动差异的可疑因素。</li>
+      </ul>
+      <div class="callout">热缓存后的相同导入测试两边均约 9 秒，因此不能把全部启动差异直接归因于 CephFS。要分离存储因素，需要受控冷缓存或同机本地仓库 A/B 测试。</div>
+    </section>
+
+    <section class="panel">
+      <h2>4. GPU、CPU 与小幅稳定差距</h2>
+      <table>
+        <thead><tr><th>采样指标</th><th>H100-hu</th><th>H100-yang</th></tr></thead>
+        <tbody>
+          <tr><td>8 卡平均利用率</td><td>约 100%</td><td>100%</td></tr>
+          <tr><td>8 卡平均 SM 频率</td><td>1731 MHz</td><td>1711 MHz</td></tr>
+          <tr><td>8 卡平均温度</td><td>75.5°C</td><td>75.8°C</td></tr>
+          <tr><td>GPU0 平均 SM 频率</td><td>1834 MHz</td><td class="warn-text">1458 MHz</td></tr>
+          <tr><td>GPU0 平均温度</td><td>69.1°C</td><td class="warn-text">81.3°C</td></tr>
+          <tr><td>CPU 配额限流</td><td>采样时为 0</td><td>采样时为 0</td></tr>
+        </tbody>
+      </table>
+      <p>两边均存在功耗或温度降频。Yang 的 GPU0 触发软件温度降频，GPU0、GPU2 的平均频率偏低；这可能贡献稳定阶段的小幅差距，但未通过单独控温实验量化其占比。</p>
+      <h3>建议</h3>
+      <ul>
+        <li>评估训练吞吐时使用 100→300 步区间，避免把启动时间算入稳定速度。</li>
+        <li>若需缩短启动时间，对 worker 数量和预取深度做短跑 A/B；优先检查 Yang 的 CephFS 代码路径与冷缓存。</li>
+        <li>检查 Yang GPU0、GPU2 的温度和散热，继续观察其频率是否长期偏低。</li>
+      </ul>
+      <p class="note">监控期间只读取日志和运行状态，未停止或修改两边的训练任务。</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

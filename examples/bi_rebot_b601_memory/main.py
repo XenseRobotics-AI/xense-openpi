@@ -20,6 +20,8 @@ import examples.run_config as run_config
 
 logger = get_logger("BiRebotB601MemoryMain")
 RUNS_DIR = Path(__file__).parent / "runs"
+# Memory protocol the broker is written against (see openpi.policies.policy_config).
+MEMORY_FORMAT = "sliding-v2"
 
 
 @dataclass
@@ -84,12 +86,20 @@ def validate_server_memory(metadata: dict, replan_steps: int) -> None:
     memory = metadata.get("memory")
     if not isinstance(memory, dict):
         raise ValueError("Server metadata is missing the memory configuration")
+    # Other formats reset the sliding window on their own schedule, which would
+    # desynchronize the server's episode from the broker's step counter.
+    memory_format = memory.get("format")
+    if memory_format != MEMORY_FORMAT:
+        raise ValueError(f"Server memory format must be {MEMORY_FORMAT!r}, got {memory_format!r}")
     hist_horizon = memory.get("hist_horizon")
     if type(hist_horizon) is not int or hist_horizon < 1:
         raise ValueError(f"Server memory hist_horizon must be a positive integer, got {hist_horizon!r}")
     hist_interval = memory.get("hist_interval")
     if type(hist_interval) is not int or hist_interval != replan_steps:
         raise ValueError(f"Server memory hist_interval ({hist_interval!r}) must match replan_steps ({replan_steps})")
+    memory_history = memory.get("memory_history")
+    if type(memory_history) is not int or memory_history < 0:
+        raise ValueError(f"Server memory memory_history must be a non-negative integer, got {memory_history!r}")
 
 
 def main(args: Args) -> None:

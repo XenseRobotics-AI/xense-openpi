@@ -12,6 +12,20 @@ from xense_client import msgpack_numpy
 logger = logging.getLogger(__name__)
 
 
+def _memory_hist_horizon(policy: _base_policy.BasePolicy, metadata: dict) -> int:
+    """Return the sliding-window length the policy advertises (1 means stateless)."""
+    for source in (getattr(policy, "metadata", None), metadata):
+        if not isinstance(source, dict):
+            continue
+        memory = source.get("memory")
+        if not isinstance(memory, dict):
+            continue
+        horizon = memory.get("hist_horizon", 1)
+        if isinstance(horizon, int) and not isinstance(horizon, bool) and horizon >= 1:
+            return horizon
+    return 1
+
+
 class WebsocketPolicyServer:
     """Serves a policy using the websocket protocol. See websocket_client_policy.py for a client implementation.
 
@@ -29,6 +43,9 @@ class WebsocketPolicyServer:
         self._host = host
         self._port = port
         self._metadata = metadata or {}
+        # Memory policies carry episode state, so they serve one client at a time.
+        self._single_client = _memory_hist_horizon(policy, self._metadata) > 1
+        self._active_client: _server.ServerConnection | None = None
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -47,6 +64,40 @@ class WebsocketPolicyServer:
 
     async def _handler(self, websocket: _server.ServerConnection):
         logger.info(f"Connection from {websocket.remote_address} opened")
+        if not self._single_client:
+            await self._serve_client(websocket)
+            return
+
+        # Single-client contract: a second connection must never observe or
+        # disturb the running episode, so it is refused before touching the policy.
+        if self._active_client is not None:
+            logger.warning(f"Rejecting {websocket.remote_address}: memory policy already serves a client")
+            await websocket.close(
+                code=websockets.frames.CloseCode.TRY_AGAIN_LATER,
+                reason="Memory policy serves a single client at a time",
+            )
+            return
+
+        self._active_client = websocket
+        try:
+            # A reconnect must not inherit the previous episode's sliding window.
+            self._start_new_episode()
+            await self._serve_client(websocket)
+        finally:
+            # Released on every exit path (clean close, exception, cancellation)
+            # so a dead client cannot lock the server out.
+            if self._active_client is websocket:
+                self._active_client = None
+            logger.info(f"Memory client slot released by {websocket.remote_address}")
+
+    def _start_new_episode(self) -> None:
+        reset = getattr(self._policy, "reset_memory_state", None)
+        if reset is None:
+            logger.warning("Memory policy exposes no reset_memory_state(); episode state may leak across clients")
+            return
+        reset()
+
+    async def _serve_client(self, websocket: _server.ServerConnection):
         packer = msgpack_numpy.Packer()
 
         await websocket.send(packer.pack(self._metadata))
