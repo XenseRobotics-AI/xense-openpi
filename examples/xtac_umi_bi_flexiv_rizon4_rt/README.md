@@ -29,10 +29,9 @@ columns of the rotation matrix.
 | `LeRobotXtacUmiRebasedDataConfig` | 20D Flexiv poses from offline rebasing, optionally mixed with robot data | Current frame |
 | `LeRobotXtacUmiFrameRelativeDataConfig` | 20D hands or 29D G1 recordings in their original frame | Anchor and current frame |
 
-The old YAML type `LeRobotXtacUmiDataConfig` loads as rebased. For an older
-frame-relative YAML, select the frame-relative type, remove the three action
-mode switches and set the original `state_anchor` explicitly. Generate separate
-normalization statistics for each training configuration.
+Choose one of the two data types above explicitly. For older frame-relative
+YAMLs, remove the three action mode switches and set the original `state_anchor`.
+Generate separate normalization statistics for each training configuration.
 
 Both policies exchange absolute Flexiv TCP poses with the client. Offline
 rebasing expresses each recording in the target robot's TCP convention.

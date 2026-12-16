@@ -3,7 +3,7 @@
 Which factory a config names decides how an XTac-UMI checkpoint encodes actions, and
 nothing downstream re-derives that: a checkpoint served with the wrong one drives the
 robot with the wrong numbers. These tests pin both pipelines, the head-view wiring they
-share, and the read-only alias that keeps older YAMLs loading.
+share, and the retired name that must stay rejected.
 """
 
 from __future__ import annotations
@@ -25,7 +25,10 @@ _REBASED_EXAMPLES = (
     "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_1120_h100",
     "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_head_1120_h100",
 )
-_FRAME_RELATIVE_EXAMPLE = "pi05_base_xtac_umi_g1_pick_place_frame_relative_h100"
+_FRAME_RELATIVE_EXAMPLES = (
+    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_h100", "Xense/xtac-umi-g1-pick-place-261119"),
+    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100", "Xense/xtac-umi-g1-pick-place-new-261211"),
+)
 
 _FACTORIES = (
     _config.LeRobotXtacUmiRebasedDataConfig,
@@ -180,15 +183,15 @@ def test_retired_action_mode_switches_are_gone(factory_cls, field):
         factory_cls(repo_id="Xense/demo", **{field: True})
 
 
-def test_registry_exposes_new_names_and_a_read_only_alias():
+def test_registry_exposes_new_names_and_rejects_the_retired_name():
     data_configs = _registry.all_registries()["DATA_CONFIGS"]
     assert data_configs["LeRobotXtacUmiRebasedDataConfig"] is _config.LeRobotXtacUmiRebasedDataConfig
     assert data_configs["LeRobotXtacUmiFrameRelativeDataConfig"] is _config.LeRobotXtacUmiFrameRelativeDataConfig
 
-    # The retired name is not registered, so nothing can serialize it...
+    # The retired name is not registered, and nothing resolves it to a new factory.
     assert "LeRobotXtacUmiDataConfig" not in data_configs
-    # ...but a YAML that still says it keeps loading, as the re-based factory.
-    assert _registry.resolve(data_configs, "LeRobotXtacUmiDataConfig") is _config.LeRobotXtacUmiRebasedDataConfig
+    with pytest.raises(KeyError, match="LeRobotXtacUmiDataConfig"):
+        _registry.resolve(data_configs, "LeRobotXtacUmiDataConfig")
     with pytest.raises(KeyError):
         _registry.resolve(_registry.MODELS, "LeRobotXtacUmiDataConfig")
 
@@ -198,20 +201,34 @@ def test_registry_exposes_new_names_and_a_read_only_alias():
     assert _registry.class_to_type_name(_config.LeRobotXtacUmiRebasedDataConfig) == "LeRobotXtacUmiRebasedDataConfig"
 
 
-def test_retired_name_loads_and_dumps_as_the_new_name():
-    config = _yaml_loader.loads(
-        """
+def test_retired_name_in_yaml_is_rejected():
+    with pytest.raises(KeyError, match="LeRobotXtacUmiDataConfig"):
+        _yaml_loader.loads(
+            """
 data:
   type: LeRobotXtacUmiDataConfig
   repo_id: Xense/demo
 """,
-        name="legacy_xtac_umi",
+            name="retired_xtac_umi",
+        )
+
+
+@pytest.mark.parametrize("factory_cls", _FACTORIES, ids=lambda cls: cls.__name__)
+def test_new_names_load_and_dump_unchanged(factory_cls):
+    type_name = factory_cls.__name__
+    config = _yaml_loader.loads(
+        f"""
+data:
+  type: {type_name}
+  repo_id: Xense/demo
+""",
+        name="xtac_umi",
     )
-    assert isinstance(config.data, _config.LeRobotXtacUmiRebasedDataConfig)
+    assert type(config.data) is factory_cls
 
     dumped = _yaml_loader.dump(config)
-    assert "type: LeRobotXtacUmiRebasedDataConfig" in dumped
-    assert _yaml_loader.loads(dumped, name="legacy_xtac_umi") == config
+    assert f"type: {type_name}" in dumped
+    assert _yaml_loader.loads(dumped, name="xtac_umi") == config
 
 
 def test_retired_switch_in_yaml_is_rejected():
@@ -233,8 +250,12 @@ def test_rebased_examples_name_the_rebased_factory(name):
     assert isinstance(config.data, _config.LeRobotXtacUmiRebasedDataConfig)
 
 
-def test_frame_relative_example_names_the_frame_relative_factory():
-    config = _config.get_config(_FRAME_RELATIVE_EXAMPLE)
+@pytest.mark.parametrize(("name", "repo_id"), _FRAME_RELATIVE_EXAMPLES)
+def test_frame_relative_examples_use_raw_hand_data(name, repo_id):
+    config = _config.get_config(name)
     assert isinstance(config.data, _config.LeRobotXtacUmiFrameRelativeDataConfig)
+    assert config.data.repo_id == repo_id
     assert config.data.state_anchor == "episode_start"
     assert config.data.use_head_pose is False
+    assert config.data.use_head_camera is False
+    assert config.model.action_horizon == 20

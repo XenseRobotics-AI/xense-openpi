@@ -89,9 +89,6 @@ def _populate_data_configs() -> None:
 
 def resolve(category: dict[str, type], type_name: str) -> type:
     """Look up a class by its registered string name, with a helpful error otherwise."""
-    # Read legacy main YAMLs while serializing only the canonical data type.
-    if category is DATA_CONFIGS and type_name == "LeRobotXtacUmiDataConfig":
-        type_name = "LeRobotXtacUmiRebasedDataConfig"
     if type_name not in category:
         available = sorted(category.keys())
         raise KeyError(f"Unknown type '{type_name}'. Known: {available}")

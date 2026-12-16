@@ -142,9 +142,6 @@ data:
   # use_head_pose: false                  # keep the trailing 9D headset pose (29D) instead of dropping it (20D)
   # state_anchor: episode_start           # previous_frame | episode_start -- what the state is relative to
   #                                       # (default episode_start). Loads the anchor frame from the state column.
-  #
-  # `type: LeRobotXtacUmiDataConfig` still loads (it reads as the re-based factory) but is
-  # never written back: serialized configs always carry one of the two names above.
 
   # ---- LeRobotDobotNova5DataConfig-specific (uncomment when used) ----
   # Single right-arm Dobot Nova5 DH. 10D state/action order:
