@@ -4,10 +4,9 @@ A pose is ``[x, y, z, r1..r6]``, where r1-r3 / r4-r6 are the first two COLUMNS o
 the rotation matrix — the same convention as the recording rig, the Flexiv driver
 and ``openpi.policies.xtac_umi_policy``.
 
-Nothing here converts between gripper end-frame conventions. Training data is
-re-based onto the arms' start TCPs (``rebase_umi_dataset.py``), which composes the
-recorded world-frame motion onto the robot's own TCP orientation, so datasets,
-checkpoints and the Flexiv driver all share the Flexiv TCP convention.
+These helpers preserve the caller's axes. Rebased data already uses Flexiv TCP
+axes. For frame-relative deployments on forward-04, ``policy_adapter.py`` converts
+between Flexiv and the recording gripper's axes.
 """
 
 import numpy as np

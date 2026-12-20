@@ -33,11 +33,9 @@ Choose one of the two data types above explicitly. For older frame-relative
 YAMLs, remove the three action mode switches and set the original `state_anchor`.
 Generate separate normalization statistics for each training configuration.
 
-Both policies exchange absolute Flexiv TCP poses with the client. Offline
-rebasing expresses each recording in the target robot's TCP convention.
-For frame-relative checkpoints, **verify that the robot TCP axes match the
-recording gripper axes**. The server composes each predicted motion onto the
-current TCP without a change of basis. The client cannot verify this alignment.
+The environment and action queue always use absolute Flexiv TCP poses. Rebased
+checkpoints use those poses directly. For frame-relative checkpoints the
+WebSocket adapter expresses the poses in the recording gripper's local axes.
 
 ## What the client asks the server
 
@@ -67,12 +65,22 @@ metadata, and a disagreement stops the run while only the websocket is connected
 
 ## Frame-relative checkpoints
 
-A frame-relative checkpoint never sees an absolute pose: the model's state is the
-motion since an anchor frame, and each action is the motion since the one before
-it. The client therefore sends the state as **two frames**, `[anchor, current]`,
-both absolute robot poses. The server computes the relative pose for the model and
-chains the predicted motions onto the current frame. The two frames never reach
-the model.
+The client sends **two absolute frames**, `[anchor, current]`. The server
+computes motion since the anchor and chains predicted local increments onto
+the current pose.
+
+The adapter converts TCP axes for the **forward-04** arm pair (left
+`Rizon4-063774`, right `Rizon4R-062090`) when the server contract resolves to
+frame-relative. Other arm pairs retain their original axes and log a warning.
+The mapping assumes **`mirrored-v1`** recordings such as
+`Xense/xtac-umi-g1-pick-place-new-261211`. On both hands
+UMI +X, +Y, +Z correspond to Flexiv TCP +Z, +X, +Y. The export already includes
+the left-hand rotation. With `C = [[0,1,0], [0,0,1], [1,0,0]]`, the adapter
+sends `R_flexiv @ C` for both frames and any absolute RTC prefix, then applies
+`R_umi @ C.T` to each returned target. World positions and gripper openings
+stay unchanged. This assumes coincident TCP origins. Verify the axes and
+origins before using another mounting, tool or recording convention. The
+server metadata does not identify the recording's TCP convention.
 
 The anchor follows `state_anchor`:
 
@@ -88,24 +96,26 @@ side never sees consecutive frames. It is also why `runtime_hz` must stay at the
 recording rate: with `previous_frame` the anchor is one observation interval old,
 and `action_hz` (below) changes playback speed, not the spacing of the pair.
 
-`runs/frame-relative.yaml` is the client preset for such a checkpoint. It pins
-`frame_relative_poses: true`, `state_anchor: episode_start` and
-`action_horizon: 20`; all three are checked against the server before the arms
-are touched. The matching training config predicts 20 actions per chunk.
+`runs/frame-relative.yaml` pins `frame_relative_poses: true` and
+`state_anchor: episode_start`. It executes 20 steps per chunk by default.
+The matching training config predicts 20 actions to limit drift as the server
+chains local motions. The rebased pick-place examples predict 50 actions.
+With RTC off, lowering the client's `action_horizon` replans earlier while
+the model still predicts the full chunk.
 
 ```bash
-python scripts/serve_policy.py --port=8000 policy:checkpoint \\
-    --policy.config=pi05_base_xtac_umi_g1_pick_place_frame_relative_h100 \\
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config=pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100 \
     --policy.dir=<checkpoint_dir>
 
-python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \
     --args.run frame-relative --args.host <policy-server-ip>
 ```
 
-In the dry run, check two things first: the first action's left TCP xyz should be
-within a few millimetres of the robot's current TCP, and dims 9 and 19 should look
-like gripper openings (0-1). Either being far off means the state/action order is
-not what the checkpoint expects.
+The dry run suppresses policy actions, but resetting the robot can still move
+it to the start pose. Check both hands' first target positions and orientations
+against their current poses. Dimensions 9 and 19 should be gripper openings
+in [0, 1]. Small first steps alone cannot establish the local axis mapping.
 
 ## Re-based checkpoints
 

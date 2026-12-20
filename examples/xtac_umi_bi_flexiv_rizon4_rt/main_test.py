@@ -91,7 +91,7 @@ def test_matching_head_camera_mode_reaches_adapter_and_environment(wiring):
     with pytest.raises(_EnvironmentConstructionError):
         main.main(main.Args(robot_recipe="forward-04", use_head_camera=True))
 
-    adapter.assert_called_once_with(server, prompt=None, use_head_camera=True)
+    adapter.assert_called_once_with(server, prompt=None, use_head_camera=True, convert_tcp_axes=False)
     assert environment.call_args.kwargs["use_head_camera"] is True
 
 
@@ -106,7 +106,7 @@ def test_old_server_warns_and_keeps_default_wrist_only_mode(wiring, monkeypatch)
 
     warnings = [call.args[0] for call in logger.warning.call_args_list]
     assert any("Cannot verify use_head_camera" in warning for warning in warnings)
-    adapter.assert_called_once_with(server, prompt=None, use_head_camera=False)
+    adapter.assert_called_once_with(server, prompt=None, use_head_camera=False, convert_tcp_axes=False)
     assert environment.call_args.kwargs["use_head_camera"] is False
 
 
@@ -162,11 +162,11 @@ def test_metadata_decides_two_frames_and_the_anchor(wiring):
     assert kwargs["send_previous_state"] is True
     assert kwargs["state_anchor"] == "episode_start"
     assert kwargs["use_head_camera"] is False
-    adapter.assert_called_once_with(server, prompt=None, use_head_camera=False)
+    adapter.assert_called_once_with(server, prompt=None, use_head_camera=False, convert_tcp_axes=True)
 
 
 def test_metadata_decides_one_frame_for_a_rebased_server(wiring):
-    server, _, environment = wiring
+    server, adapter, environment = wiring
     server.get_server_metadata.return_value = {
         **_SERVER_METADATA,
         "xtac_umi_policy": "rebased",
@@ -177,10 +177,22 @@ def test_metadata_decides_one_frame_for_a_rebased_server(wiring):
         main.main(main.Args(robot_recipe="forward-04"))
 
     assert environment.call_args.kwargs["send_previous_state"] is False
+    adapter.assert_called_once_with(server, prompt=None, use_head_camera=False, convert_tcp_axes=False)
+
+
+def test_other_bench_keeps_two_frames_without_forward_04_axis_mapping(wiring):
+    server, adapter, environment = wiring
+    server.get_server_metadata.return_value = dict(_SERVER_METADATA)
+
+    with pytest.raises(_EnvironmentConstructionError):
+        main.main(main.Args(robot_recipe="forward-05"))
+
+    assert environment.call_args.kwargs["send_previous_state"] is True
+    assert adapter.call_args.kwargs["convert_tcp_axes"] is False
 
 
 def test_pinned_flags_still_drive_a_server_that_advertises_nothing(wiring):
-    server, _, environment = wiring
+    server, adapter, environment = wiring
     server.get_server_metadata.return_value = {}
 
     with pytest.raises(_EnvironmentConstructionError):
@@ -189,10 +201,11 @@ def test_pinned_flags_still_drive_a_server_that_advertises_nothing(wiring):
     kwargs = environment.call_args.kwargs
     assert kwargs["send_previous_state"] is True
     assert kwargs["state_anchor"] == "episode_start"
+    assert adapter.call_args.kwargs["convert_tcp_axes"] is True
 
 
 def test_server_that_advertises_nothing_defaults_to_one_frame(wiring, monkeypatch):
-    server, _, environment = wiring
+    server, adapter, environment = wiring
     server.get_server_metadata.return_value = {}
     logger = mock.Mock()
     monkeypatch.setattr(main, "logger", logger)
@@ -201,6 +214,7 @@ def test_server_that_advertises_nothing_defaults_to_one_frame(wiring, monkeypatc
         main.main(main.Args(robot_recipe="forward-04"))
 
     assert environment.call_args.kwargs["send_previous_state"] is False
+    assert adapter.call_args.kwargs["convert_tcp_axes"] is False
     warnings = [call.args[0] for call in logger.warning.call_args_list]
     for key in ("action_space", "use_head_pose", "xtac_umi_policy", "action_horizon"):
         assert any(key in warning for warning in warnings), key
@@ -311,6 +325,7 @@ def test_frame_relative_run_file_loads_and_matches_the_server(stack):
     kwargs = stack.environment.call_args.kwargs
     assert kwargs["send_previous_state"] is True
     assert kwargs["state_anchor"] == "episode_start"
+    assert stack.adapter.call_args.kwargs["convert_tcp_axes"] is True
 
 
 def test_frame_relative_run_file_has_no_gripper_conversion_key():

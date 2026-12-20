@@ -1,15 +1,14 @@
 #!/usr/bin/env python
 """Run an XTac-UMI-trained OpenPI checkpoint on a BiFlexiv Rizon4 RT robot.
 
-Pipeline (everything client-side stays in the Flexiv gripper frame)::
+Pipeline::
 
     env (20D XTac-UMI-ordered obs) -> broker (Flexiv-frame action queue)
-        -> XtacUmiPolicyAdapter (shapes the request, converts nothing)
-        -> WebsocketClientPolicy -> XTac-UMI policy server
+        -> XtacUmiPolicyAdapter -> WebsocketClientPolicy -> XTac-UMI policy server
 
-Both policies accept absolute Flexiv TCP poses and return absolute targets.
-The server handles frame-relative encoding and decoding. The client preserves
-the per-side layout assembled by ``real_env.py``.
+On forward-04 the adapter converts between Flexiv and mirrored-v1 TCP axes
+for frame-relative checkpoints. The server computes relative motion and
+chains predictions. Rebased checkpoints use Flexiv axes throughout.
 
 What the server expects is read from its metadata, not guessed: ``xtac_umi_policy`` says
 whether the checkpoint consumes one 20D frame (``rebased``) or an anchor frame plus the
@@ -99,8 +98,7 @@ _DEFAULT_HORIZON = 50
 class DryRunEnvironmentWrapper(_environment.Environment):
     """Intercepts policy actions and prints them without executing on the robot.
 
-    What is printed is exactly what the robot would execute: the policy's actions are
-    already Flexiv base-frame poses.
+    The adapter has already converted targets to the robot's TCP convention.
     """
 
     def __init__(self, wrapped: XtacUmiBiFlexivRizon4RTEnvironment) -> None:
@@ -427,8 +425,24 @@ def main(args: Args) -> None:
     _check_server_head_camera(metadata, use_head_camera=args.use_head_camera)
     contract = resolve_server_contract(metadata, args)
 
-    # Everything on both sides of this adapter is in the Flexiv gripper frame.
-    converted_policy = XtacUmiPolicyAdapter(websocket_policy, prompt=args.prompt, use_head_camera=args.use_head_camera)
+    # Bind the mapping to the ordered pair checked on forward-04, including custom
+    # recipes for those arms. Other benches keep their existing TCP convention.
+    arm_pair = (robot_config.left_robot_sn, robot_config.right_robot_sn)
+    convert_tcp_axes = contract.frame_relative and arm_pair == ("Rizon4-063774", "Rizon4R-062090")
+    if convert_tcp_axes:
+        logger.info(
+            "Using forward-04 TCP axes for both hands (UMI +X/+Y/+Z = Flexiv +Z/+X/+Y). "
+            "Assumes mirrored-v1 recordings and matching TCP origins."
+        )
+    elif contract.frame_relative:
+        _warn(f"No TCP axis mapping for {arm_pair}. Passing poses unchanged. Verify both TCP frames before execution.")
+
+    converted_policy = XtacUmiPolicyAdapter(
+        websocket_policy,
+        prompt=args.prompt,
+        use_head_camera=args.use_head_camera,
+        convert_tcp_axes=convert_tcp_axes,
+    )
 
     base_environment = XtacUmiBiFlexivRizon4RTEnvironment(
         robot_config,

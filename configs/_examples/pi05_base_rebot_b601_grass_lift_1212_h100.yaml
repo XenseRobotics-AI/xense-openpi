@@ -27,7 +27,7 @@ data:
   # TCP dimensions 0:9 are relative; gripper dimension 9 stays absolute.
   use_delta_cartesian_actions: true
   base_config:
-    video_backend: pyav
+    dataset_root: /root/localstorage/hf_cache/lerobot/Xense/grass_lift_1208
     prompt_from_task: true
     tactile: false
   # Matches meta/tasks.parquet; task-derived prompts take precedence.

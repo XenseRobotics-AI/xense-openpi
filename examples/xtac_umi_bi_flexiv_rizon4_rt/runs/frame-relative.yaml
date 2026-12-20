@@ -1,12 +1,11 @@
 # Checkpoint served with xtac_umi_policy: frame_relative (e.g.
-# pi05_base_xtac_umi_g1_pick_place_frame_relative_h100), on forward-04. Starts as a
-# dry run; add --args.no-dry-run once the printed actions look right.
+# pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100), on forward-04.
+# Dry run suppresses policy actions. Reset can still move the arms to the start pose.
 #   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run frame-relative --args.host <server>
 #
-# The client sends the anchor and the current state ([2, 20]); the server turns them
-# into motion since the episode started and chains predictions onto the current
-# TCPs. Verify that each robot TCP uses the recording gripper's local axes
-# before deployment. This example applies no change of basis.
+# The adapter converts both frames [anchor, current] and any RTC prefix to
+# mirrored-v1 axes, then converts targets back to Flexiv. For both hands,
+# UMI +X/+Y/+Z map to Flexiv TCP +Z/+X/+Y. Verify matching TCP origins.
 #
 # frame_relative_poses and state_anchor below pin what this run file was written for.
 # They are checked against the server's xtac_umi_policy / state_anchor metadata
