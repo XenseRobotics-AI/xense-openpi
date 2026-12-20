@@ -13,7 +13,7 @@ lerobot-xense tree can be used directly:
 
 | Recipe | Bench | Gripper | Datasets recorded on it |
 |---|---|---|---|
-| `diagonal-07-taccap` | diagonal-07 | taccap_follower | — |
+| `diagonal-07-taccap` | diagonal-07 | taccap_follower | `Xense/bi_straw_insertion_1217` |
 | `diagonal-08-taccap` | diagonal-08 | taccap_follower | `Xense/bi_elite_cs66_rt_egg_carton_to_tray` |
 
 ## The world frame must match the training data
@@ -35,9 +35,9 @@ datasets were recorded before vs. after it.
 ## Recipe vs CLI
 
 **Recipe = bench hardware**: controller IPs, start/home poses, mount rotations,
-head camera, `gripper:` block, payload and the singularity/joint-velocity guards.
+head camera, `gripper:` block and the native planner/safety block.
 
 **CLI = run tuning**: `--args.go-to-start`, `--args.enable-tactile`,
-`--args.log-manipulability`, `--args.max-lin-speed`, `--args.max-ang-speed`. The
+`--args.max-lin-speed`, `--args.max-ang-speed`. The
 loader logs each recipe value a flag overrides. The speed caps default to `None`,
 which keeps the recipe's value.

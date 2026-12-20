@@ -1,0 +1,154 @@
+# Inference recipe — bimanual Elite CS66 RT, diagonal mount, bench 07, TacCap grippers.
+# The bench Xense/bi_straw_insertion_1217 was recorded on. Train config:
+#   configs/_examples/pi05_base_bi_elite_straw_insertion_1217_h100.yaml
+#   python -m examples.bi_elite_cs66_rt.main --args.robot-recipe diagonal-07-taccap \
+#       --args.host <server> --args.port 8000
+#
+# The `robot:` block is copied from lerobot-xense
+#   recipes/record/bi_elite_cs66_rt/bi_straw_insertion_1217.yaml (the recipe the
+#   dataset was recorded with) with the teleop/dataset/record-loop blocks dropped.
+# Keep the two in sync: in particular `native_assembly` defines the world frame
+# the policy's absolute TCP poses live in, and must stay diagonal-07.
+# Without it the driver falls back to the rotation-only *_world_rotation mapping,
+# which drops the assembly's world<-base translation and puts every state far
+# outside the training distribution.
+#
+# Tool transforms are intentionally unset, as in the recording recipe: the driver
+# reads this bench's teach-pendant TCP back at connect and logs the measured
+# offset. Do NOT copy bench-08's calibrated tool transform here.
+#
+# Run tuning (enable_tactile, speed caps) is overridden by main.py's CLI flags;
+# see recipes/README.md.
+
+robot:
+  type: bi_elite_cs66_rt
+  # Validated bench-07 assembly; overrides the legacy mount angles below.
+  native_assembly: diagonal-07
+  # Tool transforms intentionally unset: the driver reads this bench's
+  # teach-pendant TCP back at connect and logs the measured offset.
+
+  # ── Bench hardware (diagonal-07) ────────────────────────────────────────────
+  left_robot_ip: "10.192.1.129"
+  right_robot_ip: "10.192.1.108"
+  left_local_ip: "" # "" lets the OS route; set to pin the host NIC for RTSI
+  right_local_ip: ""
+  # Joint angles in RADIANS (J1..J6), the units the Elite SDK takes.
+  left_start_position_rad: [-1.3963, -0.5236, 1.5708, -0.5236, 1.5708, -0.7854]
+  right_start_position_rad: [-1.7453, -2.618, -1.5708, -2.618, -1.5708, -0.7854]
+  left_home_position_rad: [-1.3963, -0.5236, 1.5708, -0.5236, 1.5708, -0.7854]
+  right_home_position_rad: [-1.7453, -2.618, -1.5708, -2.618, -1.5708, -0.7854]
+
+  # ── Mounting ────────────────────────────────────────────────────────────────
+  # Same diagonal/opposed mounting as diagonal-08 — see that recipe for the full
+  # derivation (the pendant's 45/90 assumes a tilt about base-X, but the LEFT arm
+  # is actually tilted 45° about base-Y, verified by freedrive-probe measurement
+  # plus base-link geometry; the 180° world_yaw is the residual yaw about gravity
+  # that the pendant cannot show). *_world_rotation OVERRIDES the angles; the
+  # angles are kept because they record what the pendant reads.
+  left_mount_tilt_deg: 45.0
+  left_mount_zrot_deg: 90.0
+  left_mount_world_yaw_deg: 180.0
+  right_mount_tilt_deg: 45.0
+  right_mount_zrot_deg: 90.0
+  right_mount_world_yaw_deg: 0.0
+  left_world_rotation:
+    - [0.0, 1.0, 0.0]
+    - [-0.70710678, 0.0, 0.70710678]
+    - [0.70710678, 0.0, 0.70710678]
+  right_world_rotation:
+    - [0.0, -1.0, 0.0]
+    - [0.70710678, 0.0, -0.70710678]
+    - [0.70710678, 0.0, 0.70710678]
+
+  # ── Cameras ─────────────────────────────────────────────────────────────────
+  # Only the head is pinned here: taccap auto_discover_cameras (below) sniffs the
+  # per-side wrist + GSPS tactile cameras off the gripper's USB hub at connect.
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: "347522071393"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+    # Wrist + tactile are discovered off each gripper's USB hub at connect
+    # (gripper.auto_discover_cameras); no SNs are pinned on this bench.
+
+  # ── Control ─────────────────────────────────────────────────────────────────
+  control_mode: cartesian_servo # cartesian_servo | joint_servo
+  servoj_gain: 300 # [100, 2000]
+
+  # ── Gripper ── One block for both arms; `side` is stamped per arm at build time.
+  # Both grippers -> xense.taccap FollowerGripper (matched pair, single switch).
+  # auto_discover_cameras sniffs the wrist + GSPS tactile SNs off each gripper's
+  # USB hub at connect, which is why only the head camera is pinned above.
+  gripper:
+    type: taccap_follower
+    auto_discover_cameras: true
+    enable_tactile: true # recording value; main.py's --args.enable-tactile defaults off
+    # ── Wrist fisheye rectification ── the intrinsics live in THIS gripper's MCU
+    # flash, so the switch travels with the gripper. Needs auto_discover_cameras
+    # on (it is applied to the wrist camera as it is discovered); a recipe that
+    # pins cameras by hand sets `undistort:` on the wrist camera block instead.
+    # An uncalibrated unit falls back to the SDK's shared reference intrinsics
+    # with a warning — close, but not this unit's.
+    undistort_wrist: false
+    # fisheye_balance: 0.0                # 0 = calibrated focal length; 1 = 0.70x, widest FOV
+    require_calibrated: true
+    init_open: true
+  left_use_gripper: true
+  right_use_gripper: true
+
+  # Per-servo-tick velocity ceiling. The native planner uses
+  # min(this, native_max_tcp_*_velocity).
+  max_lin_speed: 0.25 # m/s
+  max_ang_speed: 1.0  # rad/s
+
+  # ── Native motion planning & safety (libpyelite) ────────────────────────────
+  # Same keys as third_party/libpyelite/examples/sim_safety.json. The simulator
+  # reads this block too, so the same file can be checked there first:
+  #   python -m libpyelite.sim --recipe <this file>
+  # Cartesian smoothing before IK; limits are magnitudes of the TCP twist, so a
+  # straight drag stays straight and a rotation turns about the TCP.
+  native_cartesian_motion_limits: true
+  native_max_linear_acceleration: 5.0    # m/s²
+  native_max_angular_acceleration: 10.0  # rad/s²
+  native_max_linear_jerk: 1000.0         # m/s³
+  native_max_angular_jerk: 2500.0        # rad/s³
+  # Joint Ruckig after IK. Elite publishes no joint acceleration/jerk rating:
+  # these only back the Cartesian limits up and should rarely bind.
+  native_joint_motion_limits: true
+  # Preserve the startup IK configuration; hold orientation at reach boundaries.
+  native_preserve_configuration: true
+  native_configuration_margin: 0.05235987755982989  # radians (3 degrees)
+  native_configuration_joint_span: 3.140592653589793  # unwrapped half-span, pi - 0.001
+  native_boundary_orientation_tolerance: 0.01  # radians
+  native_max_joint_velocity: [2.6, 2.6, 3.1, 3.1, 3.1, 3.1]  # rad/s; datasheet, wrist capped by the URDF's pi
+  native_max_joint_acceleration: [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]  # rad/s²
+  native_max_joint_jerk: [5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0]  # rad/s³
+  # Reject a target that jumps this far from the previous accepted one (0 = off).
+  # A rejection is a fault: the arms stop with a latched error.
+  native_max_target_translation_jump: 0.1  # m
+  native_max_target_rotation_jump: 0.3     # rad
+  native_max_target_joint_jump: 0.3        # rad, joint targets only
+  # Collision avoidance (table, stand, self, other arm): null | auto | <collision.json>.
+  # Set, the robot plans both arms through the same native StationGuard as
+  # libpyelite.sim (check the recipe there first), and MoveJ start/home moves are
+  # refused when their joint path is blocked.
+  native_collision_profile: null
+  # Grippers move freely; measured state updates geometry and constrains only the arms.
+  # Hardware mapping confirmed by the operator: 0 = closed (0 rad), 1 = open (28.92 deg).
+  # Fixed-ratio transmission gives a linear map; the other finger follows the URDF mimic.
+  native_collision_gripper_calibration:
+    left:
+      left_tool_taccap_right_finger_joint:
+        - [0.0, 0.0]
+        - [1.0, 0.5047492196767601]
+    right:
+      right_tool_taccap_right_finger_joint:
+        - [0.0, 0.0]
+        - [1.0, 0.5047492196767601]
+  # Joint-current contact stop (any link). Off until its thresholds are tuned on
+  # the bench; see third_party/libpyelite/examples/contact_monitor.json.
+  native_contact_monitor: null
