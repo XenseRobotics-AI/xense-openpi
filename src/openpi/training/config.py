@@ -147,6 +147,8 @@ class DataConfig:
     # The model config's action horizon, copied by create() so the checkpoint advertises the
     # chunk length the model actually produces.
     xtac_umi_action_horizon: int | None = None
+    # The action encoding used by the two-frame XTac-UMI policy, for checkpoint validation.
+    xtac_umi_action_representation: Literal["frame_relative", "chunk_relative"] | None = None
 
 
 DATASET_ROOT_ENV = "OPENPI_LEROBOT_DATASET_ROOT"
@@ -732,6 +734,18 @@ class LeRobotDobotNova5DataConfig(DataConfigFactory):
         )
 
 
+def _normalize_rebot_b601_wrist(data: dict) -> dict:
+    """The single-arm RT client sends right_wrist, while dataset repacking produces wrist."""
+    images = data["images"]
+    if "right_wrist" not in images:
+        return data
+    if "wrist" in images:
+        raise ValueError("Expected only one B601 wrist camera, got both wrist and right_wrist")
+    images = dict(images)
+    images["wrist"] = images.pop("right_wrist")
+    return {**data, "images": images}
+
+
 @dataclasses.dataclass(frozen=True)
 class LeRobotRebotB601DataConfig(LeRobotDobotNova5DataConfig):
     """Single-arm Rebot B601 RT Cartesian recordings with one gripper.
@@ -766,9 +780,14 @@ class LeRobotRebotB601DataConfig(LeRobotDobotNova5DataConfig):
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        base = super().create(assets_dirs, model_config)
         return dataclasses.replace(
-            super().create(assets_dirs, model_config),
+            base,
             repack_transforms=self.repack_transforms,
+            data_transforms=dataclasses.replace(
+                base.data_transforms,
+                inputs=[_normalize_rebot_b601_wrist, *base.data_transforms.inputs],
+            ),
         )
 
 
@@ -914,8 +933,10 @@ class LeRobotXtacUmiFrameRelativeDataConfig(_XtacUmiSharedDataConfig):
     x forward, y left from the headset), which has nothing to do with a robot base. State
     and actions are therefore rewritten relative to an anchor, `inv(T_anchor) @ T`, for
     every pose (both TCPs, and the head pose with `use_head_pose`); gripper openings stay
-    absolute. Actions are chained, each step relative to the one before, so no coordinate
-    of the Pico world frame reaches the model.
+    absolute. Actions are chained, each step relative to the one before
+    (`action_representation="frame_relative"`), or measured from the current observation for
+    the whole chunk (`"chunk_relative"`); either way no coordinate of the Pico world frame
+    reaches the model.
 
     The anchor frame is loaded alongside the current one through
     `DataConfig.previous_state_keys`; see `DataConfig.state_anchor` for the two anchors.
@@ -927,8 +948,10 @@ class LeRobotXtacUmiFrameRelativeDataConfig(_XtacUmiSharedDataConfig):
     # What the model's state is relative to: the previous frame (per-step motion) or the
     # episode's first frame (progress and position since the episode began). The latter
     # gives the model absolute-within-episode information the per-step form cannot, while
-    # still cancelling the Pico world origin. Actions are chained either way.
+    # still cancelling the Pico world origin. Independent of the action representation.
     state_anchor: Literal["previous_frame", "episode_start"] = "episode_start"
+    # Both pose transforms validate this setting during create().
+    action_representation: Literal["frame_relative", "chunk_relative"] = "frame_relative"
 
     def _validate_state_anchor(self) -> None:
         # YAML passes strings straight through (the Literal annotation is not enforced at
@@ -948,11 +971,19 @@ class LeRobotXtacUmiFrameRelativeDataConfig(_XtacUmiSharedDataConfig):
             ],
             outputs=[xtac_umi_policy.XtacUmiOutputs(action_dim=29 if self.use_head_pose else 20)],
         )
-        # push() puts the output transform first, so the model's chunk is chained back onto
+        # push() puts the output transform first, so the model's chunk is put back onto
         # the stashed absolute state before it is trimmed to the policy's action dim.
         data_transforms = data_transforms.push(
-            inputs=[xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses(state_anchor=self.state_anchor)],
-            outputs=[xtac_umi_frame_relative_policy.XtacUmiFrameAbsolutePoses()],
+            inputs=[
+                xtac_umi_frame_relative_policy.XtacUmiFrameRelativePoses(
+                    state_anchor=self.state_anchor, action_representation=self.action_representation
+                )
+            ],
+            outputs=[
+                xtac_umi_frame_relative_policy.XtacUmiFrameAbsolutePoses(
+                    action_representation=self.action_representation
+                )
+            ],
         )
 
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
@@ -977,6 +1008,7 @@ class LeRobotXtacUmiFrameRelativeDataConfig(_XtacUmiSharedDataConfig):
             xtac_umi_policy="frame_relative",
             xtac_umi_use_head_pose=self.use_head_pose,
             xtac_umi_action_horizon=model_config.action_horizon,
+            xtac_umi_action_representation=self.action_representation,
         )
 
 

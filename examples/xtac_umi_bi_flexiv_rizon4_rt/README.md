@@ -63,11 +63,19 @@ metadata, and a disagreement stops the run while only the websocket is connected
 --args.frame-relative-poses True --args.state-anchor episode_start
 ```
 
-## Frame-relative checkpoints
+## Frame-relative and chunk-relative checkpoints
 
-The client sends **two absolute frames**, `[anchor, current]`. The server
-computes motion since the anchor and chains predicted local increments onto
-the current pose.
+Both use `xtac_umi_policy: frame_relative`. The client sends **two absolute
+frames**, `[anchor, current]`, and receives absolute targets. The server
+computes the state relative to the anchor. With the default
+`data.action_representation: frame_relative`, it chains predicted motions
+starting at the current pose. With `chunk_relative`, it applies every predicted
+motion directly to the current pose. Gripper openings stay absolute.
+
+The 50-step example `pi05_base_xtac_umi_g1_pick_place_chunk_relative_1221_h100`
+uses `chunk_relative`. Compute fresh normalization statistics before training
+and use the same config for serving. The server checks the action representation
+against `assets/xtac_umi_policy.json` in the checkpoint.
 
 The adapter converts TCP axes for the **forward-04** arm pair (left
 `Rizon4-063774`, right `Rizon4R-062090`) when the server contract resolves to
@@ -98,10 +106,9 @@ and `action_hz` (below) changes playback speed, not the spacing of the pair.
 
 `runs/frame-relative.yaml` pins `frame_relative_poses: true` and
 `state_anchor: episode_start`. It executes 20 steps per chunk by default.
-The matching training config predicts 20 actions to limit drift as the server
-chains local motions. The rebased pick-place examples predict 50 actions.
-With RTC off, lowering the client's `action_horizon` replans earlier while
-the model still predicts the full chunk.
+The 1211 frame-relative training config predicts 20 actions. For the 50-step
+chunk-relative model with RTC off, keep the preset to replan after 20 steps
+or add `--args.action-horizon 50` to run the full chunk.
 
 ```bash
 python scripts/serve_policy.py --port=8000 policy:checkpoint \

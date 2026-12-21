@@ -36,7 +36,7 @@ weight_loader:
   params_path: gs://openpi-assets/checkpoints/pi05_base/params
 data:
   type: LeRobotXtacUmiFrameRelativeDataConfig
-  repo_id: Xense/xtac-umi-g1-pick-place-261119
+  repo_id: Xense/xtac-umi-g1-pick-place-new-261211
   use_head_pose: false
   use_head_camera: false
   # The model's state is the pose since the episode's first frame (inv(T_0) @ T_t): it

@@ -52,6 +52,13 @@ def _check_xtac_umi_policy_asset(checkpoint_dir: pathlib.Path, expected: dict[st
     try:
         contents = sidecar.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if expected.get("action_representation") == "chunk_relative":
+            # Nothing records how a legacy checkpoint encodes its actions, so loading one as
+            # chunk-relative would decode chained actions chunk-wise instead of refusing.
+            raise ValueError(
+                f"XTac-UMI checkpoint {checkpoint_dir} has no recorded xtac_umi_policy settings, so it "
+                "cannot be served as a chunk-relative policy (action_representation='chunk_relative')."
+            ) from None
         logging.warning("Legacy XTac-UMI checkpoint %s has no recorded xtac_umi_policy settings.", checkpoint_dir)
         return
 
@@ -107,6 +114,10 @@ def _policy_metadata(train_config: _config.TrainConfig, data_config: _config.Dat
         # A rebased policy has no anchor: drop a stale key the serve YAML may still carry, so the
         # metadata never advertises one next to a single-frame policy.
         metadata.pop("state_anchor", None)
+    if "action_representation" not in description:
+        # Same for the action representation: only a chunk-relative policy advertises one, so a
+        # stale key in the serve YAML must not reach a frame-relative or rebased client.
+        metadata.pop("action_representation", None)
     return metadata
 
 

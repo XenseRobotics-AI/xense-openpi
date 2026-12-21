@@ -1,9 +1,9 @@
 """Unit tests for the frame-relative XTac-UMI transforms.
 
 The contract these tests pin: the model never sees a pose in the Pico world frame.
-State and actions are rewritten relative to an anchor frame, the actions as a
-chain, and ``XtacUmiFrameAbsolutePoses`` walks that chain back onto whatever frame
-the robot is actually in. Everything here works on 20D hand-only data and on 29D
+Actions are expressed relative to the previous target or the current observation.
+``XtacUmiFrameAbsolutePoses`` restores them in the robot's coordinate system.
+Everything here works on 20D hand-only data and on 29D
 G1 data that keeps the headset pose, on single samples and on the batches the
 norm-stats path feeds in.
 """
@@ -275,13 +275,14 @@ def test_frame_absolute_passes_data_without_actions_through():
 # ---- batches ----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("mode", ["frame_relative", "chunk_relative"])
 @pytest.mark.parametrize("dim", [20, 29])
-def test_frame_relative_batches_match_per_sample(dim):
+def test_frame_relative_batches_match_per_sample(dim, mode):
     """The norm-stats path hands over [batch, 2, D] / [batch, horizon, D]."""
     rng = np.random.default_rng(14)
     state = _random_g1(rng, (3, 2))[..., :dim]
     actions = _random_g1(rng, (3, 5))[..., :dim]
-    transform = frame_relative.XtacUmiFrameRelativePoses()
+    transform = frame_relative.XtacUmiFrameRelativePoses(action_representation=mode)
 
     batched = transform({"state": state, "actions": actions})
     singles = [transform({"state": state[i], "actions": actions[i]}) for i in range(len(state))]
@@ -290,20 +291,23 @@ def test_frame_relative_batches_match_per_sample(dim):
     np.testing.assert_allclose(batched["actions"], np.stack([single["actions"] for single in singles]), atol=1e-9)
 
 
+@pytest.mark.parametrize("mode", ["frame_relative", "chunk_relative"])
 @pytest.mark.parametrize("dim", [20, 29])
-def test_frame_relative_batch_round_trips_through_inference_context(dim):
+def test_frame_relative_batch_round_trips_through_inference_context(dim, mode):
     rng = np.random.default_rng(15)
     state = _random_g1(rng, (3, 2))[..., :dim]
     actions = _random_g1(rng, (3, 4))[..., :dim]
-    relative = frame_relative.XtacUmiFrameRelativePoses()({"state": state, "actions": actions})["actions"]
+    transform = frame_relative.XtacUmiFrameRelativePoses(action_representation=mode)
+    relative = transform({"state": state, "actions": actions})["actions"]
 
     robot_from_pico = _random_rigid(rng)
-    inference = frame_relative.XtacUmiFrameRelativePoses()({"state": _transform_poses(robot_from_pico, state)})
+    inference = transform({"state": _transform_poses(robot_from_pico, state)})
     padded = np.concatenate((relative, np.zeros((3, 4, 32 - dim))), axis=-1)
-    outputs = frame_relative.XtacUmiFrameAbsolutePoses()(
+    outputs = frame_relative.XtacUmiFrameAbsolutePoses(action_representation=mode)(
         {"actions": padded, _transforms.INFERENCE_CONTEXT_KEY: inference[_transforms.INFERENCE_CONTEXT_KEY]}
     )
 
+    assert _transforms.INFERENCE_CONTEXT_KEY not in outputs
     assert outputs["actions"].shape == (3, 4, dim)
     np.testing.assert_allclose(outputs["actions"], _transform_poses(robot_from_pico, actions), atol=1e-6)
 
@@ -365,7 +369,8 @@ def test_episode_start_anchor_grows_with_progress_and_cancels_the_world_frame():
     np.testing.assert_allclose(moved["state"], from_start["state"], atol=1e-9)
 
 
-def test_infer_reencodes_rtc_prefix_and_restores_absolute_actions(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("mode", "expected_prefix"), [("frame_relative", [1.0, 3.0]), ("chunk_relative", [1.0, 4.0])])
+def test_infer_reencodes_rtc_prefix_and_restores_absolute_actions(tmp_path, monkeypatch, mode, expected_prefix):
     """Echo an RTC prefix through the full policy, including model padding."""
     import torch
 
@@ -374,11 +379,12 @@ def test_infer_reencodes_rtc_prefix_and_restores_absolute_actions(tmp_path, monk
     class EchoPrefix(torch.nn.Module):
         def sample_actions(self, device, observation, prev_chunk_left_over):
             np.testing.assert_allclose(observation.state[0, 0], 2.0)
-            np.testing.assert_allclose(prev_chunk_left_over[0, :, 0], [1.0, 3.0])
+            np.testing.assert_allclose(prev_chunk_left_over[0, :, 0], expected_prefix)
             return prev_chunk_left_over
 
     monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
-    config = _config.LeRobotXtacUmiFrameRelativeDataConfig().create(tmp_path, _config.pi0_config.Pi0Config())
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(action_representation=mode)
+    config = factory.create(tmp_path, _config.pi0_config.Pi0Config())
     server = policy.Policy(
         EchoPrefix(),
         is_pytorch=True,
@@ -398,7 +404,8 @@ def test_infer_reencodes_rtc_prefix_and_restores_absolute_actions(tmp_path, monk
 
 
 @pytest.mark.parametrize("state_anchor", ["previous_frame", "episode_start"])
-def test_frame_relative_pipeline_and_norm_stats_match(tmp_path, monkeypatch, state_anchor):
+@pytest.mark.parametrize("mode", ["frame_relative", "chunk_relative"])
+def test_frame_relative_pipeline_and_norm_stats_match(tmp_path, monkeypatch, state_anchor, mode):
     """Training transforms and the parquet norm-stats path agree on a 29D G1 episode."""
     import pathlib
 
@@ -409,7 +416,7 @@ def test_frame_relative_pipeline_and_norm_stats_match(tmp_path, monkeypatch, sta
 
     monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: _transforms.Group())
     config = _config.LeRobotXtacUmiFrameRelativeDataConfig(
-        repo_id="fake_g1", use_head_pose=True, state_anchor=state_anchor
+        repo_id="fake_g1", use_head_pose=True, state_anchor=state_anchor, action_representation=mode
     ).create(tmp_path, _config.pi0_config.Pi0Config(pi05=True))
 
     rng = np.random.default_rng(7)
@@ -458,3 +465,129 @@ def test_frame_relative_pipeline_and_norm_stats_match(tmp_path, monkeypatch, sta
     for start in (0, lengths[0]):
         for pose in frame_relative._pose_slices(29):
             np.testing.assert_allclose(batch["state"][start, pose], _IDENTITY9, atol=1e-5)
+
+
+# ---- chunk-relative actions -------------------------------------------------
+
+
+def _chunk_encoder(**kwargs) -> frame_relative.XtacUmiFrameRelativePoses:
+    return frame_relative.XtacUmiFrameRelativePoses(action_representation="chunk_relative", **kwargs)
+
+
+def _chunk_decoder() -> frame_relative.XtacUmiFrameAbsolutePoses:
+    return frame_relative.XtacUmiFrameAbsolutePoses(action_representation="chunk_relative")
+
+
+def test_action_representation_defaults_to_frame_relative():
+    assert frame_relative.XtacUmiFrameRelativePoses().action_representation == "frame_relative"
+    assert frame_relative.XtacUmiFrameAbsolutePoses().action_representation == "frame_relative"
+
+
+@pytest.mark.parametrize(
+    "transform_cls", [frame_relative.XtacUmiFrameRelativePoses, frame_relative.XtacUmiFrameAbsolutePoses]
+)
+def test_action_representation_rejects_unknown_values(transform_cls):
+    """The Literal annotation is not enforced at runtime, so an unknown value must fail."""
+    with pytest.raises(ValueError, match="action_representation must be"):
+        transform_cls(action_representation="absolute")
+
+
+def test_chunk_relative_reads_rotation_from_the_current_observation():
+    """A later step still measures from T_t: 3 cm along the fingertips, then a 90 deg yaw."""
+    current = np.zeros(20)
+    current[frame_relative.LEFT_TCP] = [0.5, 0.2, 0.3, 0, 1, 0, -1, 0, 0]  # fingertips along world +y
+    current[frame_relative.RIGHT_TCP] = [0.5, -0.2, 0.3, 0, 1, 0, -1, 0, 0]
+    current[[9, 19]] = [0.8, 0.6]
+    actions = np.stack([current.copy(), current.copy(), current.copy()])
+    actions[1, 1] += 0.03  # left: 3 cm along world +y = along its own fingertips
+    actions[1, 11] += 0.10  # right: 10 cm along world +y
+    actions[2, 13:19] = [-1, 0, 0, 0, -1, 0]  # right: yawed 90 deg left
+    actions[:, [9, 19]] = [0.4, 0.3]
+
+    out = _chunk_encoder()({"state": np.stack((current, current)), "actions": actions})["actions"]
+
+    np.testing.assert_allclose(out[0, frame_relative.LEFT_TCP], _IDENTITY9, atol=1e-9)
+    np.testing.assert_allclose(out[1, frame_relative.LEFT_TCP], [0.03, 0, 0, 1, 0, 0, 0, 1, 0], atol=1e-9)
+    np.testing.assert_allclose(out[1, 10:13], [0.10, 0, 0], atol=1e-9)
+    # Step 2 returns to the original position with a 90 degree yaw.
+    np.testing.assert_allclose(out[2, frame_relative.RIGHT_TCP], [0, 0, 0, 0, 1, 0, -1, 0, 0], atol=1e-9)
+    np.testing.assert_array_equal(out[:, [9, 19]], np.tile([0.4, 0.3], (3, 1)))
+
+
+@pytest.mark.parametrize("dim", [20, 29])
+def test_chunk_relative_every_step_measures_from_the_current_state(dim):
+    """inv(T_t) @ A_k for every k, hands and head alike."""
+    rng = np.random.default_rng(21)
+    state = _random_g1(rng, (2,))[..., :dim]
+    actions = _random_g1(rng, (5,))[..., :dim]
+
+    out = _chunk_encoder()({"state": state, "actions": actions})["actions"]
+
+    current = np.broadcast_to(state[1], actions.shape)  # the same T_t for every step
+    for pose in frame_relative._pose_slices(dim):
+        np.testing.assert_allclose(
+            out[:, pose], frame_relative._relative_pose9(current[:, pose], actions[:, pose]), atol=1e-9
+        )
+    np.testing.assert_array_equal(out[:, [9, 19]], actions[:, [9, 19]])
+
+
+@pytest.mark.parametrize("dim", [20, 29])
+def test_chunk_relative_matches_the_chain_only_on_the_first_step(dim):
+    rng = np.random.default_rng(26)
+    state = _random_g1(rng, (2,))[..., :dim]
+    actions = _random_g1(rng, (4,))[..., :dim]
+
+    chained = frame_relative.XtacUmiFrameRelativePoses()({"state": state, "actions": actions})["actions"]
+    chunked = _chunk_encoder()({"state": state, "actions": actions})["actions"]
+
+    np.testing.assert_allclose(chunked[0], chained[0], atol=1e-9)
+    assert not np.allclose(chunked[1:], chained[1:], atol=1e-6)
+
+
+@pytest.mark.parametrize("dim", [20, 29])
+def test_chunk_relative_encoding_ignores_earlier_steps(dim):
+    """Moving an earlier action leaves the later deltas exactly as they were."""
+    rng = np.random.default_rng(22)
+    state = _random_g1(rng, (2,))[..., :dim]
+    actions = _random_g1(rng, (5,))[..., :dim]
+    transform = _chunk_encoder()
+
+    original = transform({"state": state, "actions": actions})["actions"]
+    moved = actions.copy()
+    moved[0] = _random_g1(rng, ())[:dim]
+    perturbed = transform({"state": state, "actions": moved})["actions"]
+
+    np.testing.assert_allclose(perturbed[1:], original[1:], atol=1e-9)
+
+
+@pytest.mark.parametrize("dim", [20, 29])
+def test_chunk_relative_decoding_ignores_earlier_steps(dim):
+    """T_t @ dT_k per step: one delta cannot move another step's absolute pose."""
+    rng = np.random.default_rng(23)
+    state = _random_g1(rng, (2,))[..., :dim]
+    actions = _random_g1(rng, (4,))[..., :dim]
+    encode = _chunk_encoder()
+    context = encode({"state": state})[_transforms.INFERENCE_CONTEXT_KEY]
+    delta = encode({"state": state, "actions": actions})["actions"]
+
+    decode = _chunk_decoder()
+    original = decode({"actions": delta.copy(), _transforms.INFERENCE_CONTEXT_KEY: context})["actions"]
+    moved = delta.copy()
+    moved[1] = _random_g1(rng, ())[:dim]
+    perturbed = decode({"actions": moved, _transforms.INFERENCE_CONTEXT_KEY: context})["actions"]
+
+    np.testing.assert_allclose(original, actions, atol=1e-9)
+    np.testing.assert_allclose(perturbed[[0, 2, 3]], original[[0, 2, 3]], atol=1e-9)
+
+
+@pytest.mark.parametrize("state_anchor", ["previous_frame", "episode_start"])
+def test_chunk_relative_leaves_the_state_encoding_alone(state_anchor):
+    """action_representation picks the actions only; state_anchor still owns the state."""
+    rng = np.random.default_rng(25)
+    state = _random_g1(rng, (2,))
+    actions = _random_g1(rng, (3,))
+
+    chained = frame_relative.XtacUmiFrameRelativePoses(state_anchor=state_anchor)({"state": state, "actions": actions})
+    chunked = _chunk_encoder(state_anchor=state_anchor)({"state": state, "actions": actions})
+
+    np.testing.assert_allclose(chunked["state"], chained["state"], atol=1e-12)
