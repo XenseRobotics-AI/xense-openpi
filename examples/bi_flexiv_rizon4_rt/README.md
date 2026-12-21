@@ -96,8 +96,9 @@ silent.
 | `--args.stiffness-ratio` | `0.2` | Cartesian stiffness (0–1) |
 | `--args.inner-control-hz` | `1000` | How often each 1 kHz RT loop consumes a new Python command |
 | `--args.interpolate-cmds` | `True` | Enable linear interpolation between consumed commands |
-| `--args.runtime-hz` | `20.0` | Policy inference Hz |
+| `--args.runtime-hz` | `30.0` | Synchronous observation/action loop target Hz |
 | `--args.action-horizon` | `50` | Steps per action chunk |
+| `--args.action-hz` | `0` | Enable decoupled action emission at this Hz; `0` keeps the synchronous loop |
 | `--args.num-episodes` | `1` | Episodes to run |
 | `--args.max-episode-steps` | `100000` | Max steps per episode |
 | `--args.dry-run` | `False` | Print actions, do not execute |
@@ -116,6 +117,16 @@ mamba run -n lerobot-xense python -m examples.bi_flexiv_rizon4_rt.main \
     --args.execution-horizon 50 \
     --args.blend-steps 3
 ```
+
+The shipped Flexiv demonstrations and the default camera recipe run at 30 Hz.
+Keep `runtime_hz` and `action_hz` at 30 Hz unless the checkpoint was trained at
+another rate. Increasing `action_hz` consumes the same predicted action chunk
+faster. It does not interpolate the policy trajectory or create new actions.
+`inner_control_hz=1000` keeps the C++ servo thread at 1 kHz, but it does not
+make Python actions run at 1 kHz. In the current RT implementation,
+`interpolate_cmds` takes effect when `inner_control_hz` is below 1000. If the
+30 Hz pose updates need RT-side interpolation, test
+`--args.inner-control-hz 30` on the bench with conservative motion limits.
 
 #### Dry run (no robot motion)
 

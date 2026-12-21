@@ -30,6 +30,7 @@ class Runtime:
 
         self._in_episode = False
         self._episode_steps = 0
+        self._last_step_start: float | None = None
         # Set by request_stop() so a SIGINT during episode N doesn't kick off
         # episode N+1. Checked between episodes in run().
         self._stop_requested = False
@@ -84,22 +85,23 @@ class Runtime:
 
         self._in_episode = True
         self._episode_steps = 0
+        self._last_step_start = None
         step_time = 1 / self._max_hz if self._max_hz > 0 else 0
-        last_step_time = time.time()
+        last_step_time = time.perf_counter()
 
         while self._in_episode:
             self._step()
             self._episode_steps += 1
 
             # Sleep to maintain the desired frame rate
-            now = time.time()
+            now = time.perf_counter()
             dt = now - last_step_time
 
             # logger.info(f"dt={dt*1000:.2f}ms")
 
             if dt < step_time:
                 time.sleep(step_time - dt)
-                last_step_time = time.time()
+                last_step_time = time.perf_counter()
             else:
                 last_step_time = now
 
@@ -111,32 +113,44 @@ class Runtime:
         """A single step of the runtime loop."""
         import time
 
-        t0 = time.time()
+        t0 = time.perf_counter()
+        cycle_period_ms = None
+        if self._last_step_start is not None:
+            cycle_period_ms = (t0 - self._last_step_start) * 1000.0
+        self._last_step_start = t0
         observation = self._environment.get_observation()
-        t1 = time.time()
+        t1 = time.perf_counter()
 
         action = self._agent.get_action(observation)
-        t2 = time.time()
+        t2 = time.perf_counter()
 
         self._environment.apply_action(action)
-        t3 = time.time()
+        t3 = time.perf_counter()
 
         for subscriber in self._subscribers:
             subscriber.on_step(observation, action)
-        t4 = time.time()
+        t4 = time.perf_counter()
 
         if self._environment.is_episode_complete() or (
             self._max_episode_steps > 0 and self._episode_steps >= self._max_episode_steps
         ):
             self.mark_episode_complete()
 
-        # every 20 steps print the detailed timing
-        # if self._episode_steps % 20 == 0:
-        logger.info(
-            f"⏱️  Runtime _step_time: "
-            f"get_observation={((t1 - t0) * 1000):.2f}ms | "
-            f"get_action={((t2 - t1) * 1000):.2f}ms | "
-            f"apply_action={((t3 - t2) * 1000):.2f}ms | "
-            f"subscriber={((t4 - t3) * 1000):.2f}ms | "
-            f"total_time={((t4 - t0) * 1000):.2f}ms"
-        )
+        # Keep detailed timing available for diagnostics without writing a log
+        # line on every control step. Terminal logging can consume a meaningful
+        # part of a 30 Hz loop when camera and policy timings are close to the
+        # period budget.
+        if self._episode_steps % 20 == 0:
+            rate_suffix = (
+                f"cycle_period={cycle_period_ms:.2f}ms | effective_hz={(1000.0 / cycle_period_ms):.2f}"
+                if cycle_period_ms is not None
+                else "cycle_period=n/a | effective_hz=n/a"
+            )
+            logger.info(
+                f"⏱️  Runtime _step_time: "
+                f"get_observation={((t1 - t0) * 1000):.2f}ms | "
+                f"get_action={((t2 - t1) * 1000):.2f}ms | "
+                f"apply_action={((t3 - t2) * 1000):.2f}ms | "
+                f"subscriber={((t4 - t3) * 1000):.2f}ms | "
+                f"total_time={((t4 - t0) * 1000):.2f}ms | {rate_suffix}"
+            )

@@ -180,9 +180,18 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                         # estimated_delay must not exceed qsize or we'd freeze zero
                         # actions as prefix.
                         current_qsize = self._action_queue.qsize()
-                        if current_qsize > 0:
-                            estimated_delay_steps = min(estimated_delay_steps, current_qsize)
-                        estimated_delay_steps = max(0, estimated_delay_steps)
+                        if current_qsize == 0:
+                            # An exhausted queue has no committed prefix. Sending a
+                            # positive delay here makes the model freeze zero-padded
+                            # actions, which then get executed after the merge.
+                            # Delay zero tells the sampler to generate a free chunk
+                            # while the queue is recovering.
+                            logger.warn(
+                                "RTC: action queue exhausted before inference started; "
+                                "sending inference_delay=0. Inference is not keeping up "
+                                "with execution -- raise action_queue_size_to_get_new_actions."
+                            )
+                        estimated_delay_steps = max(0, min(estimated_delay_steps, current_qsize))
 
                         # Get leftover actions for RTC guidance
                         # Use fixed_length to prevent JAX recompilation on shape changes
@@ -387,7 +396,7 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         if action is None:
             # Queue empty after first inference - this shouldn't happen often
             # Wait briefly and retry
-            logger.warning("Action queue empty! Waiting...")
+            logger.warn("Action queue empty! Waiting...")
             start_wait = time.time()
             while action is None and (time.time() - start_wait) < 5.0:
                 time.sleep(0.005)
@@ -452,7 +461,12 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
             )
         logger.info("Pre-episode warmup complete. First control step will have no JIT delay.")
 
-    def stop(self):
+    def stop(self, join_timeout: float = 2.0):
         self._stop_event.set()
         if self._thread.is_alive():
-            self._thread.join()
+            self._thread.join(timeout=join_timeout)
+            if self._thread.is_alive():
+                # WebSocket recv() may be blocked while the server is down.
+                # Do not hold robot shutdown hostage to that network call. The
+                # worker is a daemon and will exit with the process.
+                logger.warn("RTCActionChunkBroker worker did not exit within timeout")

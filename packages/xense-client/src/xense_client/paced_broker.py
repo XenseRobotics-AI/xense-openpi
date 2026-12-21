@@ -150,7 +150,7 @@ class PacedBroker(_base_policy.BasePolicy):
         if self._producer_thread is not None:
             self._producer_thread.join(timeout=join_timeout)
             if self._producer_thread.is_alive():
-                logger.warning("PacedBroker producer did not exit within timeout")
+                logger.warn("PacedBroker producer did not exit within timeout")
             self._producer_thread = None
 
     # ------------------------------------------------------------------

@@ -312,6 +312,7 @@ def _refuse_foreign_action_space(server_metadata: dict, args: Args) -> None:
 
 def main(args: Args) -> None:
     logger.info(_run_config.describe(args, Args, RUNS_DIR))
+    logger.info(f"xense_client RTC broker: {rtc_action_chunk_broker.__file__}")
     if args.robot_recipe is None:
         raise SystemExit(
             "No bench selected. Pass --args.robot-recipe <name>, or --args.run <name> "
@@ -417,8 +418,9 @@ def main(args: Args) -> None:
     # per-step elapsed time, so it must match the actual pop rate.
     effective_broker_hz = args.action_hz if decoupled_mode else args.runtime_hz
 
+    rtc_policy = None
     if args.rtc_enabled:
-        policy = rtc_action_chunk_broker.RTCActionChunkBroker(
+        rtc_policy = rtc_action_chunk_broker.RTCActionChunkBroker(
             policy=ws_client_policy,
             frequency_hz=effective_broker_hz,
             action_queue_size_to_get_new_actions=args.action_queue_size_to_get_new_actions,
@@ -429,13 +431,12 @@ def main(args: Args) -> None:
             dry_run=args.dry_run,
             # Training used DeltaActions(mask=[True]*18 + [False]*2): the first
             # 18 action dims (bi-arm TCP XYZ + 6D rot) are deltas relative to
-            # obs.state; the last 2 (grippers) are absolute. Telling the broker
-            # this lets it re-base prev_chunk_left_over from the previous
-            # inference's state into the current obs.state before sending, so
-            # the model sees a prefix consistent with its training distribution
-            # and the postfix joins smoothly at merge.
+            # obs.state; the last 2 (grippers) are absolute. The policy server
+            # applies that same input transform to the RTC prefix. The client
+            # argument remains for compatibility with older broker call sites.
             delta_state_dim=18,
         )
+        policy = rtc_policy
     else:
         policy = action_chunk_broker.ActionChunkBroker(
             policy=ws_client_policy,
@@ -544,6 +545,17 @@ def main(args: Args) -> None:
         traceback.print_exc()
         raise
     finally:
+        # Stop producer threads before disconnecting the robot. In RTC mode the
+        # inference worker is independent of Runtime and otherwise survives
+        # until process exit, potentially issuing requests while shutdown is
+        # already moving the arms home.
+        try:
+            if hasattr(policy, "stop"):
+                policy.stop()
+            if rtc_policy is not None and rtc_policy is not policy:
+                rtc_policy.stop()
+        except Exception as e:
+            logger.warn(f"Error stopping policy worker: {e}")
         safe_disconnect()
 
 
