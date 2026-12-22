@@ -80,6 +80,11 @@ def _pose_slices(dim: int) -> tuple[slice, ...]:
     raise ValueError(f"Expected a {STATE_DIM}D or {G1_STATE_DIM}D XTac-UMI vector, got {dim}D")
 
 
+def _validate_action_representation(value: str) -> None:
+    if value not in ("frame_relative", "chunk_relative"):
+        raise ValueError(f"action_representation must be 'frame_relative' or 'chunk_relative'; got {value!r}.")
+
+
 @dataclasses.dataclass(frozen=True)
 class XtacUmiFrameRelativePoses(transforms.DataTransformFn):
     """Frame-relative poses: the model sees SE(3) motion, never the Pico world frame.
@@ -98,8 +103,10 @@ class XtacUmiFrameRelativePoses(transforms.DataTransformFn):
       the progress and the absolute position within the episode that the frame-relative
       form cannot.
 
-    Either way the actions are chained relative to the frame before each one,
-    ``inv(T_t) @ A_0``, ``inv(A_0) @ A_1``, ..., which keeps every step the same size.
+    The action representation is independent of ``state_anchor``.
+    ``frame_relative`` (default) chains targets as ``inv(T_t) @ A_0``,
+    ``inv(A_0) @ A_1``, and so on. ``chunk_relative`` uses the current observation
+    for every target in the chunk, ``inv(T_t) @ A_k``.
 
     - ``state`` must be ``[..., 2, D]``: the anchor and the current absolute frame.
       ``DataConfig.previous_state_keys`` supplies the pair (the frame before, or the
@@ -116,6 +123,10 @@ class XtacUmiFrameRelativePoses(transforms.DataTransformFn):
     """
 
     state_anchor: Literal["previous_frame", "episode_start"] = "episode_start"
+    action_representation: Literal["frame_relative", "chunk_relative"] = "frame_relative"
+
+    def __post_init__(self) -> None:
+        _validate_action_representation(self.action_representation)
 
     def __call__(self, data: dict) -> dict:
         state = np.asarray(data["state"])
@@ -137,8 +148,12 @@ class XtacUmiFrameRelativePoses(transforms.DataTransformFn):
             actions = np.asarray(data["actions"])
             if actions.shape[-1] != state.shape[-1]:
                 raise ValueError(f"actions are {actions.shape[-1]}D but state is {state.shape[-1]}D")
-            # The frame before each action: the current state, then the action before it.
-            before = np.concatenate((current[..., None, :], actions[..., :-1, :]), axis=-2)
+            if self.action_representation == "chunk_relative":
+                # Broadcast the current pose across the horizon after converting it to SE(3).
+                before = current[..., None, :]
+            else:
+                # The frame before each action: the current state, then the action before it.
+                before = np.concatenate((current[..., None, :], actions[..., :-1, :]), axis=-2)
             relative_actions = np.array(actions, copy=True)
             for pose in poses:
                 relative_actions[..., pose] = _relative_pose9(before[..., pose], actions[..., pose])
@@ -150,11 +165,18 @@ class XtacUmiFrameRelativePoses(transforms.DataTransformFn):
 
 @dataclasses.dataclass(frozen=True)
 class XtacUmiFrameAbsolutePoses(transforms.DataTransformFn):
-    """Chain ``XtacUmiFrameRelativePoses`` actions back onto the current pose.
+    """Restore absolute targets from ``XtacUmiFrameRelativePoses`` actions.
 
-    ``A_0 = T_t @ dT_0``, ``A_k = A_{k-1} @ dT_k``. Gripper dims pass through. Returns
-    the action dims of the stashed state (20 or 29), dropping the model's padding.
+    Frame-relative decoding chains ``A_0 = T_t @ dT_0``, then ``A_k = A_{k-1} @ dT_k``.
+    Chunk-relative decoding uses ``A_k = T_t @ dT_k`` independently for each step.
+    Gripper dims pass through. Returns the action dims of the stashed state (20 or 29),
+    dropping the model's padding.
     """
+
+    action_representation: Literal["frame_relative", "chunk_relative"] = "frame_relative"
+
+    def __post_init__(self) -> None:
+        _validate_action_representation(self.action_representation)
 
     def __call__(self, data: dict) -> dict:
         if "actions" not in data:
@@ -174,11 +196,15 @@ class XtacUmiFrameAbsolutePoses(transforms.DataTransformFn):
             )
         relative = padded[..., :dim]
         actions = np.array(relative, copy=True)
-        pose_before = current
-        for k in range(relative.shape[-2]):
+        if self.action_representation == "chunk_relative":
             for pose in poses:
-                actions[..., k, pose] = _compose_pose9(pose_before[..., pose], relative[..., k, pose])
-            pose_before = actions[..., k, :]
+                actions[..., pose] = _compose_pose9(current[..., None, pose], relative[..., pose])
+        else:
+            pose_before = current
+            for k in range(relative.shape[-2]):
+                for pose in poses:
+                    actions[..., k, pose] = _compose_pose9(pose_before[..., pose], relative[..., k, pose])
+                pose_before = actions[..., k, :]
         result["actions"] = actions
         return result
 

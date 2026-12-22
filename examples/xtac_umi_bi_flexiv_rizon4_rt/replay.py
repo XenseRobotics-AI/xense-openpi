@@ -1,82 +1,52 @@
 #!/usr/bin/env python
-"""Replay a handheld XTac-UMI episode on a BiFlexiv Rizon4 RT robot.
+"""Replay one handheld XTac-UMI episode on a BiFlexiv Rizon4 RT without a policy server.
 
-No policy server: ``UmiReplayAgent`` composes the recorded hand motion onto the
-arms' start TCPs and the synchronous Runtime sends one target per step. See
-``replay_agent.py`` for the mapping and the checks that run before the first target.
+The default rebase mode plans the whole trajectory from the reset pose.
+On forward-04, chunk_relative supports measured and planned TCP anchors.
+See runs/replay-chunk-relative.yaml for a preset.
 
-The episode should have been recorded with the hands starting roughly the way the
-arms do at the recipe's start joints; that is what the yaw is estimated from.
-
-Dry run is the default: the robot connects and resets to its start pose, the plan
-is built and summarized from the real start TCPs, and no target is sent.
-
-Example::
-
-    # Build and check the plan only (connecting and resetting still moves the arms to the start pose)
-    python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay --args.run replay \\
-        --args.repo-id Xense/<dataset> --args.episode 0
-
-    # Replay on the arms at quarter speed
-    python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay --args.run replay \\
-        --args.repo-id Xense/<dataset> --args.episode 0 \\
-        --args.speed-scale 0.25 --args.no-dry-run
+Dry runs connect and reset the arms. They preview the full motion using planned
+chunk endpoints, so they cannot predict actual tracking error or drift.
 """
 
 from dataclasses import dataclass
 import pathlib
 import signal
 import time
-from typing import override
+from typing import Literal
 
 from lerobot.utils.robot_utils import get_logger
-from xense_client.runtime import environment as _environment
-from xense_client.runtime import runtime as _runtime
 
 import examples.bi_flexiv_rizon4_rt.recipe as _recipe
 import examples.run_config as _run_config
-from examples.xtac_umi_bi_flexiv_rizon4_rt import replay_agent as _replay_agent
+from examples.xtac_umi_bi_flexiv_rizon4_rt import umi_replay as _umi_replay
 from examples.xtac_umi_bi_flexiv_rizon4_rt.env import XtacUmiBiFlexivRizon4RTEnvironment
 
 logger = get_logger("XtacUmiReplay")
 
 RUNS_DIR = pathlib.Path(__file__).parent / "runs"
 
+# The replay modes umi_replay implements; rebase is what this CLI has always done.
+REPLAY_MODES = ("rebase", "chunk_relative")
 
-class ReplayEnvironment(_environment.Environment):
-    """Ends the episode when the agent runs out of targets; in a dry run, sends none."""
+# The only ordered arm pair the chunk-relative TCP axis mapping was checked on: left
+# Rizon4-063774, right Rizon4R-062090 (mirrored-v1 recordings, coincident TCP origins).
+FORWARD04_ARM_PAIR = ("Rizon4-063774", "Rizon4R-062090")
 
-    def __init__(
-        self,
-        wrapped: XtacUmiBiFlexivRizon4RTEnvironment,
-        agent: _replay_agent.UmiReplayAgent,
-        *,
-        dry_run: bool,
-    ) -> None:
-        self._wrapped = wrapped
-        self._agent = agent
-        self._dry_run = dry_run
+# rebase_umi_dataset.py writes this into a re-based dataset. Its poses are already in
+# the arm frame, so there is no recording-frame motion left to replay chunk by chunk.
+REBASE_PROVENANCE = pathlib.Path("meta/rebase.json")
 
-    @override
-    def reset(self) -> None:
-        self._wrapped.reset()
 
-    @override
-    def is_episode_complete(self) -> bool:
-        # A dry run has nothing to step through once the plan is built and reported.
-        return self._dry_run or self._agent.done
+def _warn(message: str) -> None:
+    """Warn through whichever method this logger exposes.
 
-    @override
-    def get_observation(self) -> dict:
-        return self._wrapped.get_observation()
-
-    @override
-    def apply_action(self, action: dict) -> None:
-        if not self._dry_run:
-            self._wrapped.apply_action(action)
-
-    def disconnect(self) -> None:
-        self._wrapped.disconnect()
+    ``get_logger`` hands back an spdlog ``SinkLogger`` in the client environment (``warn``,
+    no ``warning``); a stdlib logger is the other way round. The path that warns here is
+    the cleanup path, which must keep going.
+    """
+    emit = getattr(logger, "warning", None) or logger.warn
+    emit(message)
 
 
 @dataclass
@@ -101,8 +71,22 @@ class Args:
     # Episode index within the dataset.
     episode: int = 0
 
+    # rebase: compose the motion onto the arms' start TCPs (any bench).
+    # chunk_relative: apply recorded motion in chunks on forward-04 (raw dataset only).
+    replay_mode: Literal["rebase", "chunk_relative"] = "rebase"
+    # Recorded actions per chunk, before speed scaling.
+    action_horizon: int = 50
+    # For chunk_relative, start each chunk at the measured TCPs (measured)
+    # or follow the preview continuously from the reset pose (planned).
+    anchor_mode: Literal["measured", "planned"] = "measured"
+    # Stop if a measured TCP differs from the last target by more than these
+    # limits at a chunk boundary. Applies to both anchor modes.
+    max_reanchor_m: float = 0.01
+    max_reanchor_deg: float = 5.0
+
     # Pico-world -> arm-World yaw in degrees. None = estimate it from the two hands'
     # start fingertip headings; giving it also skips the start-pose consistency checks.
+    # chunk_relative uses TCP-relative motion and refuses an explicit yaw.
     yaw_deg: float | None = None
     # Playback speed relative to the recording, in (0, 1].
     speed_scale: float = 1.0
@@ -125,12 +109,70 @@ class Args:
     # Where each run's planned and measured trajectory is written (.npz); None disables it.
     trajectory_dir: pathlib.Path | None = pathlib.Path("replay_logs")
 
-    # Build and report the plan without sending any target. Pass --args.no-dry-run to move.
+    # Build and report the plan without sending any target; the arms still connect and
+    # reset. Pass --args.no-dry-run to move.
     dry_run: bool = True
 
 
+def check_args(args: Args) -> None:
+    """Refuse flags that cannot run, before anything is loaded or connected."""
+    if args.replay_mode not in REPLAY_MODES:
+        raise SystemExit(f"--args.replay-mode must be one of {', '.join(REPLAY_MODES)}, got {args.replay_mode!r}")
+    if args.anchor_mode not in _umi_replay.ANCHOR_MODES:
+        raise SystemExit(
+            f"--args.anchor-mode must be one of {', '.join(_umi_replay.ANCHOR_MODES)}, got {args.anchor_mode!r}"
+        )
+    if args.replay_mode == "rebase" and args.anchor_mode == "planned":
+        raise SystemExit("--args.anchor-mode planned needs --args.replay-mode chunk_relative")
+    if args.action_horizon < 1:
+        raise SystemExit(f"--args.action-horizon must be >= 1, got {args.action_horizon}")
+
+
+def _check_dataset(args: Args, dataset_dir: pathlib.Path) -> None:
+    """chunk_relative replays a recording in its own frame, so refuse a re-based dataset."""
+    if args.replay_mode == "chunk_relative" and (dataset_dir / REBASE_PROVENANCE).exists():
+        raise SystemExit(
+            f"{dataset_dir} is a re-based dataset ({REBASE_PROVENANCE} is there): its poses are already in the "
+            "arm frame. Point chunk_relative at the original mirrored-v1 recording."
+        )
+
+
+def _check_arm_pair(args: Args, robot_config) -> None:
+    """chunk_relative needs the TCP axis mapping checked on forward-04, and only there."""
+    if args.replay_mode != "chunk_relative":
+        return
+    arm_pair = (robot_config.left_robot_sn, robot_config.right_robot_sn)
+    if arm_pair != FORWARD04_ARM_PAIR:
+        raise SystemExit(
+            f"chunk_relative replay needs the forward-04 arm pair {FORWARD04_ARM_PAIR} in that order "
+            f"(mirrored-v1 TCP axes); this recipe has {arm_pair}. Use --args.replay-mode rebase on this bench."
+        )
+    logger.info(
+        "chunk_relative replay: forward-04 TCP axes for both hands "
+        "(UMI +X/+Y/+Z = Flexiv +Z/+X/+Y; mirrored-v1 recordings, coincident TCP origins assumed)"
+    )
+
+
+def _install_stop_handlers(replay: _umi_replay.UmiReplay) -> dict[int, object]:
+    """Ask the replay to stop on SIGINT/SIGTERM; return the handlers to put back."""
+
+    def handler(signum: int, frame: object) -> None:
+        del frame
+        replay.request_stop()
+
+    return {signum: signal.signal(signum, handler) for signum in (signal.SIGINT, signal.SIGTERM)}
+
+
+def _restore_signal_handlers(previous: dict[int, object]) -> None:
+    """Put the process's own handlers back, whatever the replay did."""
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)
+
+
 def main(args: Args) -> None:
+    """Replay one recorded episode: load, precheck, connect, run, disconnect."""
     logger.info(_run_config.describe(args, Args, RUNS_DIR))
+    check_args(args)
     if args.robot_recipe is None:
         raise SystemExit(
             f"No bench selected. Pass --args.robot-recipe <name>. Recipes: {', '.join(_recipe.available_recipes())}."
@@ -138,15 +180,18 @@ def main(args: Args) -> None:
     if args.repo_id is None and args.dataset_root is None:
         raise SystemExit("No episode selected. Pass --args.repo-id (or --args.dataset-root) and --args.episode.")
 
-    # Load the episode before touching the arms, so a bad path costs nothing.
-    dataset_dir = _replay_agent.resolve_dataset_dir(args.repo_id or "", args.dataset_root)
-    episode = _replay_agent.load_episode(dataset_dir, args.episode)
-    logger.info(
-        f"Episode {args.episode} of {dataset_dir}: {len(episode.actions)} frames, "
-        f"{len(episode.actions) / episode.fps:.1f} s at {episode.fps:g} Hz"
-    )
-    agent = _replay_agent.UmiReplayAgent(
+    # Load the episode and build the replay before touching the arms: umi_replay prechecks
+    # the recording while constructing, so a bad dataset or flag costs no connection.
+    dataset_dir = _umi_replay.resolve_dataset_dir(args.repo_id or "", args.dataset_root)
+    _check_dataset(args, dataset_dir)
+    episode = _umi_replay.load_episode(dataset_dir, args.episode)
+    replay = _umi_replay.UmiReplay(
         episode,
+        replay_mode=args.replay_mode,
+        action_horizon=args.action_horizon,
+        anchor_mode=args.anchor_mode,
+        max_reanchor_m=args.max_reanchor_m,
+        max_reanchor_deg=args.max_reanchor_deg,
         yaw_deg=args.yaw_deg,
         speed_scale=args.speed_scale,
         max_step_m=args.max_step_m,
@@ -154,7 +199,20 @@ def main(args: Args) -> None:
         max_yaw_spread_deg=args.max_yaw_spread_deg,
         max_displacement_m=args.max_displacement_m,
     )
+    logger.info(
+        f"Episode {args.episode} of {dataset_dir}: {len(episode.actions)} frames, "
+        f"{len(episode.actions) / episode.fps:.1f} s at {episode.fps:g} Hz"
+    )
+    summary = f"Replay mode: {args.replay_mode}, speed x{args.speed_scale:g}"
+    if args.replay_mode == "chunk_relative":
+        summary += (
+            f", {args.action_horizon}-step chunks, anchor mode {args.anchor_mode} "
+            f"(chunk start limits {args.max_reanchor_m * 1000:g} mm / {args.max_reanchor_deg:g} deg)"
+        )
+    logger.info(summary)
 
+    # Decoding the recipe does not connect, so the arm-pair refusal below is still
+    # raised before the environment is built.
     recipe_path = _recipe.resolve_recipe_path(args.robot_recipe)
     robot_config = _recipe.load_robot_config(
         recipe_path,
@@ -171,41 +229,29 @@ def main(args: Args) -> None:
         f"(left={robot_config.left_robot_sn}, right={robot_config.right_robot_sn}, "
         f"gripper={robot_config.gripper.type if robot_config.gripper else None})"
     )
-    if args.dry_run:
-        logger.info("DRY RUN: the robot connects and resets, the plan is reported, no target is sent")
+    _check_arm_pair(args, robot_config)
 
-    environment = ReplayEnvironment(
-        XtacUmiBiFlexivRizon4RTEnvironment(robot_config, setup_robot=True),
-        agent,
-        dry_run=args.dry_run,
-    )
-    # The plan has one target per source frame period, so the loop runs at the recording rate.
-    runtime = _runtime.Runtime(
-        environment=environment,
-        agent=agent,
-        subscribers=[],
-        max_hz=episode.fps,
-        num_episodes=1,
-    )
-
-    def signal_handler(sig, frame) -> None:
-        del sig, frame
-        logger.info("Ctrl+C received; stopping runtime")
-        runtime.request_stop()
-
-    signal.signal(signal.SIGINT, signal_handler)
+    environment = None
+    previous_handlers = _install_stop_handlers(replay)
     try:
-        runtime.run()
+        if args.dry_run:
+            logger.info("DRY RUN: the robot connects and resets, the plan is previewed, no target is sent")
+        environment = XtacUmiBiFlexivRizon4RTEnvironment(robot_config, setup_robot=True)
+        replay.run(environment, dry_run=args.dry_run)
         if not args.dry_run:
-            logger.info(agent.tracking_summary())
+            logger.info(replay.tracking_summary())
     finally:
         try:
-            environment.disconnect()
-        except Exception as error:
-            logger.warning(f"Error while disconnecting: {error}")
-        if args.trajectory_dir is not None:
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            agent.save_trajectory(args.trajectory_dir / f"episode{args.episode}_{stamp}.npz")
+            try:
+                if environment is not None:
+                    environment.disconnect()
+            except Exception as error:
+                _warn(f"Error while disconnecting: {error}")
+            if args.trajectory_dir is not None:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                replay.save_trajectory(args.trajectory_dir / f"episode{args.episode}_{stamp}.npz")
+        finally:
+            _restore_signal_handlers(previous_handlers)
 
 
 if __name__ == "__main__":

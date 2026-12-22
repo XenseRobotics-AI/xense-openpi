@@ -63,11 +63,19 @@ metadata, and a disagreement stops the run while only the websocket is connected
 --args.frame-relative-poses True --args.state-anchor episode_start
 ```
 
-## Frame-relative checkpoints
+## Frame-relative and chunk-relative checkpoints
 
-The client sends **two absolute frames**, `[anchor, current]`. The server
-computes motion since the anchor and chains predicted local increments onto
-the current pose.
+Both use `xtac_umi_policy: frame_relative`. The client sends **two absolute
+frames**, `[anchor, current]`, and receives absolute targets. The server
+computes the state relative to the anchor. With the default
+`data.action_representation: frame_relative`, it chains predicted motions
+starting at the current pose. With `chunk_relative`, it applies every predicted
+motion directly to the current pose. Gripper openings stay absolute.
+
+The 50-step example `pi05_base_xtac_umi_g1_pick_place_chunk_relative_1221_h100`
+uses `chunk_relative`. Compute fresh normalization statistics before training
+and use the same config for serving. The server checks the action representation
+against `assets/xtac_umi_policy.json` in the checkpoint.
 
 The adapter converts TCP axes for the **forward-04** arm pair (left
 `Rizon4-063774`, right `Rizon4R-062090`) when the server contract resolves to
@@ -98,10 +106,9 @@ and `action_hz` (below) changes playback speed, not the spacing of the pair.
 
 `runs/frame-relative.yaml` pins `frame_relative_poses: true` and
 `state_anchor: episode_start`. It executes 20 steps per chunk by default.
-The matching training config predicts 20 actions to limit drift as the server
-chains local motions. The rebased pick-place examples predict 50 actions.
-With RTC off, lowering the client's `action_horizon` replans earlier while
-the model still predicts the full chunk.
+The 1211 frame-relative training config predicts 20 actions. For the 50-step
+chunk-relative model with RTC off, keep the preset to replan after 20 steps
+or add `--args.action-horizon 50` to run the full chunk.
 
 ```bash
 python scripts/serve_policy.py --port=8000 policy:checkpoint \
@@ -241,8 +248,60 @@ python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
     --args.run fwd04-rebased-head --args.host 192.168.142.220
 ```
 
-## Open-loop replay
+## Replay a recorded episode
 
-`replay.py` replays one handheld episode on the same bench with no policy server
-(see [runs/replay.yaml](runs/replay.yaml)); it is independent of the frame modes and
-the server metadata above.
+Use `replay.py` with an original handheld LeRobot episode. Both modes run without
+a model or policy server. **Dry runs still connect and move the arms to the start
+pose.** They send no replay targets. Check the reported motion and the physical
+setup before adding `--args.no-dry-run`.
+
+```bash
+# Preview chunk-relative motion with planned anchors on forward-04
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay \
+    --args.run replay-chunk-relative --args.anchor-mode planned \
+    --args.repo-id Xense/xtac-umi-g1-pick-place-new-261211 --args.episode 0
+
+# Preview the same recording with the original rebase mapping
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay \
+    --args.run replay \
+    --args.repo-id Xense/xtac-umi-g1-pick-place-new-261211 --args.episode 0
+```
+
+[Rebase](runs/replay.yaml) is the default. It aligns the full recording with
+the arms' start TCPs using one world yaw, estimated from the two fingertip
+headings or set with `--args.yaw-deg`.
+
+[Chunk relative](runs/replay-chunk-relative.yaml) requires **mirrored-v1** hand
+axes, coincident TCP origins and the ordered forward-04 arm pair described above.
+Verify the recording and mounting. The CLI checks the arm serial numbers and
+rejects datasets marked with `meta/rebase.json`. The absence of that file cannot
+confirm the axis convention. Omit `--args.yaw-deg` in this mode.
+
+For each hand, all actions in a chunk use the same recorded reference
+`inv(state[s]) @ action[s+k]`. Replay uses the same axis conversion as
+`policy_adapter.py`. Gripper openings remain absolute.
+
+For `chunk_relative`, choose the anchor with `--args.anchor-mode` or the
+`anchor_mode` setting in the run YAML.
+
+- `measured` (default) uses the actual TCP poses at the start of each chunk.
+  Position and orientation errors at a boundary can shift subsequent targets.
+- `planned` uses the reset TCP poses for the first chunk and the previous
+  planned endpoint for each subsequent chunk. Replay sends the previewed
+  targets without repeating a boundary target or waiting for the arms to
+  settle. Tracking errors do not change future targets.
+
+Both settings preview the same motion from a given reset pose. At each chunk
+start, replay stops if either measured TCP differs from the last command
+(initially the reset pose) by more than 10 mm or 5° by default
+(`--args.max-reanchor-m` and `--args.max-reanchor-deg`). Displacement limits
+always refer to the initial reset pose. The CLI rejects `planned` with `rebase`.
+
+- `--args.action-horizon 50` counts recorded actions. At quarter speed, a full
+  chunk produces 200 control steps at the recording rate. The final chunk uses
+  only the remaining actions.
+- Ctrl+C or SIGTERM requests a stop. Reset and disconnect can move the arms.
+- The default `replay_logs/` archive records the preview (`plan`), dispatched
+  targets (`sent`), observations before each command (`states`) and
+  `anchor_mode` (empty for `rebase`). In both anchor modes, `segment_anchors`
+  contains the measured TCP states at chunk starts.

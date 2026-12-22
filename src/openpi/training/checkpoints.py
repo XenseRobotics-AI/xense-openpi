@@ -50,16 +50,31 @@ def xtac_umi_policy_description(data_config: _config.DataConfig) -> dict[str, An
         "use_head_pose": data_config.xtac_umi_use_head_pose,
         "xtac_umi_use_head_camera": head_camera.use_head_camera if head_camera is not None else False,
     }
+    representation = data_config.xtac_umi_action_representation
+    if representation is not None and representation not in ("frame_relative", "chunk_relative"):
+        # The factories validate this, but a hand-built DataConfig reaches here too: an
+        # unknown value must never be recorded as if it were the chained default.
+        raise ValueError(
+            f"xtac_umi_action_representation must be 'frame_relative' or 'chunk_relative'; got {representation!r}."
+        )
+
     if policy == "frame_relative":
         # Only frame-relative policies anchor their state. A rebased config keeps the DataConfig
         # default anchor, which means nothing to a single-frame policy: recording it would make
         # clients warn about an anchor they never send (examples/xtac_umi_bi_flexiv_rizon4_rt/main.py).
         description["state_anchor"] = data_config.state_anchor
+        if representation == "chunk_relative":
+            # Keep the original sidecar schema for chained actions. Serving checks the exact key set.
+            description["action_representation"] = representation
     else:
+        if representation is not None:
+            raise ValueError(
+                f"XTac-UMI policy {policy!r} has no frame-relative action representation; "
+                f"got action_representation={representation!r}."
+            )
         # Rebased policies delta-encode the TCP dims against the current state, unless the factory
         # was told not to; a client that integrates the chunk back has to be served the encoding the
-        # checkpoint was trained with. Frame-relative never uses DeltaActions (it chains poses
-        # instead), so the key is rebased-only.
+        # checkpoint was trained with. Only the rebased policy uses DeltaActions.
         description["use_delta_actions"] = any(
             isinstance(transform, _transforms.DeltaActions) for transform in data_config.data_transforms.inputs
         )

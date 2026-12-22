@@ -29,6 +29,8 @@ _FRAME_RELATIVE = {
         use_head_camera=True, head_camera_key="observation.images.head", head_valid_key=None
     ),
 }
+# The same frame-relative config, with every action measured from the current observation.
+_CHUNK_RELATIVE = {**_FRAME_RELATIVE, "xtac_umi_action_representation": "chunk_relative"}
 
 
 def _save_assets(tmp_path, monkeypatch, data_config) -> epath.Path:
@@ -104,6 +106,20 @@ def test_xtac_umi_head_camera_json_skips_other_configs():
                 "state_anchor": "episode_start",
             },
         ),
+        (
+            # Only chunk-relative records the representation: frame-relative and rebased sidecars
+            # written before it existed keep loading unchanged.
+            _CHUNK_RELATIVE,
+            {
+                "action_space": "xtac_umi",
+                "xtac_umi_policy": "frame_relative",
+                "action_horizon": 20,
+                "use_head_pose": True,
+                "xtac_umi_use_head_camera": True,
+                "state_anchor": "episode_start",
+                "action_representation": "chunk_relative",
+            },
+        ),
     ],
 )
 def test_xtac_umi_policy_description(kwargs, expected):
@@ -130,7 +146,7 @@ def test_save_state_writes_head_camera_json_as_checkpoint_asset(tmp_path, monkey
     }
 
 
-@pytest.mark.parametrize("kwargs", [_REBASED, _FRAME_RELATIVE])
+@pytest.mark.parametrize("kwargs", [_REBASED, _FRAME_RELATIVE, _CHUNK_RELATIVE])
 def test_save_state_writes_policy_json_as_checkpoint_asset(tmp_path, monkeypatch, kwargs):
     data_config = _config.DataConfig(**kwargs)
 
@@ -145,3 +161,29 @@ def test_save_state_skips_policy_json_for_other_configs(tmp_path, monkeypatch):
     assets = _save_assets(tmp_path, monkeypatch, _config.DataConfig())
 
     assert not (assets / "xtac_umi_policy.json").exists()
+
+
+@pytest.mark.parametrize("representation", [None, "frame_relative"])
+def test_frame_relative_description_omits_the_chained_representation(representation):
+    """A frame-relative checkpoint keeps its pre-existing contract: no representation key."""
+    data_config = _config.DataConfig(
+        xtac_umi_policy="frame_relative",
+        xtac_umi_action_horizon=20,
+        xtac_umi_action_representation=representation,
+    )
+
+    assert "action_representation" not in checkpoints.xtac_umi_policy_description(data_config)
+
+
+def test_xtac_umi_policy_description_rejects_an_unknown_action_representation():
+    data_config = _config.DataConfig(xtac_umi_policy="frame_relative", xtac_umi_action_representation="absolute")
+
+    with pytest.raises(ValueError, match="xtac_umi_action_representation must be"):
+        checkpoints.xtac_umi_policy_description(data_config)
+
+
+def test_xtac_umi_policy_description_rejects_an_action_representation_on_rebased():
+    data_config = _config.DataConfig(xtac_umi_policy="rebased", xtac_umi_action_representation="chunk_relative")
+
+    with pytest.raises(ValueError, match="has no frame-relative action representation"):
+        checkpoints.xtac_umi_policy_description(data_config)

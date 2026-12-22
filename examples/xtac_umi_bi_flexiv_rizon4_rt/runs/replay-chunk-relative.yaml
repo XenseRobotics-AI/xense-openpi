@@ -1,0 +1,26 @@
+# Chunk-relative replay of one raw handheld XTac-UMI episode on forward-04 (no policy server).
+#   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay --args.run replay-chunk-relative \
+#       --args.repo-id Xense/<raw-dataset> --args.episode 0
+#
+# By default, each chunk starts from the measured TCPs. Use --args.anchor-mode planned
+# to send the previewed targets continuously. Both modes stop at a chunk boundary
+# if a measured TCP differs from the last target by more than 10 mm or 5 degrees.
+#
+# Only for mirrored-v1 recordings on the forward-04 arm pair (left Rizon4-063774, right
+# Rizon4R-062090, in that order) and only for a raw dataset: meta/rebase.json or any
+# other arm pair is refused before the robot connects.
+#
+# Starts as a dry run at quarter speed: the arms still reset to the start pose and the
+# planned end pose is previewed, but no target is sent. Add --args.no-dry-run once the
+# reported plan looks right, and keep the first real run slow.
+
+robot_recipe: forward-04
+replay_mode: chunk_relative
+action_horizon: 50
+anchor_mode: measured
+dry_run: true
+# The replay anchors on the TCPs the arms reach at the recipe's start joints.
+go_to_start: true
+
+speed_scale: 0.25
+log_level: INFO

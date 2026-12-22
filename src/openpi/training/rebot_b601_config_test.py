@@ -49,3 +49,28 @@ def test_rebot_b601_dataset_pipeline_roundtrip(monkeypatch, tmp_path, use_delta)
     result["actions"] = np.pad(result["actions"], ((0, 0), (0, model.action_dim - 10)))
     restored = transforms.compose(data_config.data_transforms.outputs)(result)
     np.testing.assert_allclose(restored["actions"], actions)
+
+
+def test_rebot_b601_rt_camera_names(monkeypatch, tmp_path):
+    monkeypatch.setattr(_config.ModelTransformFactory, "__call__", lambda self, model: transforms.Group())
+    model = _config.pi0_config.Pi0Config(pi05=True)
+    factory = _config.LeRobotRebotB601DataConfig(repo_id="Xense/grass_lift_1208")
+    # Serving bypasses the dataset repack step, including for RTC prefixes.
+    preprocess = transforms.compose(factory.create(tmp_path, model).data_transforms.inputs)
+    head = np.full((3, 8, 8), 1, dtype=np.uint8)
+    wrist = np.full((3, 8, 8), 2, dtype=np.uint8)
+    obs = {"images": {"head": head, "right_wrist": wrist}, "state": np.zeros(10, dtype=np.float32)}
+    result = preprocess(obs)
+    np.testing.assert_array_equal(result["image"]["base_0_rgb"], head.transpose(1, 2, 0))
+    np.testing.assert_array_equal(result["image"]["right_wrist_0_rgb"], wrist.transpose(1, 2, 0))
+    assert result["image_mask"]["right_wrist_0_rgb"]
+    assert not result["image_mask"]["left_wrist_0_rgb"]
+    assert set(obs["images"]) == {"head", "right_wrist"}
+
+    with pytest.raises(ValueError, match="both wrist and right_wrist"):
+        preprocess({**obs, "images": {**obs["images"], "wrist": wrist}})
+    with pytest.raises(ValueError, match="Unexpected cameras"):
+        preprocess({**obs, "images": {**obs["images"], "extra": wrist}})
+    nova = _config.LeRobotDobotNova5DataConfig(repo_id="test/nova")
+    with pytest.raises(ValueError, match="Unexpected cameras"):
+        transforms.compose(nova.create(tmp_path, model).data_transforms.inputs)(obs)

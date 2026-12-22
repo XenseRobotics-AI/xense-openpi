@@ -231,7 +231,7 @@ class DecoupledRuntime:
                     try:
                         subscriber.on_step(obs_snapshot, action)
                     except Exception as e:
-                        logger.warning(f"subscriber.on_step raised: {e}")
+                        logger.warn(f"subscriber.on_step raised: {e}")
 
             self._action_steps += 1
             if self._max_episode_steps > 0 and self._action_steps >= self._max_episode_steps:

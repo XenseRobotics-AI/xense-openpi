@@ -37,6 +37,10 @@ _FRAME_RELATIVE = {
     "state_anchor": "episode_start",
 }
 
+# The same frame-relative policy, with every action measured from the current observation.
+_CHUNK_RELATIVE_RECORD = {**_FRAME_RELATIVE_RECORD, "action_representation": "chunk_relative"}
+_CHUNK_RELATIVE = {**_FRAME_RELATIVE, "action_representation": "chunk_relative"}
+
 
 def _data_config(
     policy: str = "rebased",
@@ -46,11 +50,13 @@ def _data_config(
     state_anchor: str | None = None,
     use_head_camera: bool = False,
     delta: bool = True,
+    action_representation: str | None = None,
 ) -> _config.DataConfig:
     return _config.DataConfig(
         xtac_umi_policy=policy,
         xtac_umi_action_horizon=horizon,
         xtac_umi_use_head_pose=use_head_pose,
+        xtac_umi_action_representation=action_representation,
         state_anchor=state_anchor,
         xtac_umi_head_camera=_config.XtacUmiHeadCameraConfig(
             use_head_camera,
@@ -99,7 +105,7 @@ def _check(checkpoint_dir, data_config):
 
 @pytest.mark.parametrize(
     ("record", "overrides"),
-    [(_REBASED_RECORD, {}), (_FRAME_RELATIVE_RECORD, _FRAME_RELATIVE)],
+    [(_REBASED_RECORD, {}), (_FRAME_RELATIVE_RECORD, _FRAME_RELATIVE), (_CHUNK_RELATIVE_RECORD, _CHUNK_RELATIVE)],
 )
 def test_matching_checkpoint(tmp_path, caplog, record, overrides):
     data_config = _data_config(**overrides)
@@ -140,9 +146,10 @@ def test_rebased_absolute_actions_are_allowed(tmp_path, caplog):
     assert not caplog.records
 
 
-def test_missing_xtac_umi_policy_asset_warns(tmp_path, caplog):
+@pytest.mark.parametrize("overrides", [{}, _FRAME_RELATIVE], ids=["rebased", "frame_relative"])
+def test_missing_xtac_umi_policy_asset_warns(tmp_path, caplog, overrides):
     with caplog.at_level(logging.WARNING):
-        _check(tmp_path, _data_config())
+        _check(tmp_path, _data_config(**overrides))
 
     assert "no recorded xtac_umi_policy settings" in caplog.text
     assert str(tmp_path) in caplog.text
@@ -264,3 +271,63 @@ def test_non_xtac_config_ignores_sidecars_and_preserves_metadata(tmp_path, caplo
 
     assert not caplog.records
     assert policy_config._policy_metadata(config, data_config) is metadata
+
+
+def test_chunk_relative_checkpoint_is_refused_by_a_frame_relative_serve_config(tmp_path):
+    data_config = _data_config(**_FRAME_RELATIVE)
+    _write_matching_assets(tmp_path, data_config, policy_record=_CHUNK_RELATIVE_RECORD)
+
+    with pytest.raises(ValueError, match=r"Unexpected keys \['action_representation'\]"):
+        _check(tmp_path, data_config)
+
+
+def test_frame_relative_checkpoint_is_refused_by_a_chunk_relative_serve_config(tmp_path):
+    data_config = _data_config(**_CHUNK_RELATIVE)
+    _write_matching_assets(tmp_path, data_config, policy_record=_FRAME_RELATIVE_RECORD)
+
+    with pytest.raises(ValueError, match="Missing action_representation"):
+        _check(tmp_path, data_config)
+
+
+def test_recorded_action_representation_must_match(tmp_path):
+    data_config = _data_config(**_CHUNK_RELATIVE)
+    _write_matching_assets(
+        tmp_path,
+        data_config,
+        policy_record={**_CHUNK_RELATIVE_RECORD, "action_representation": "frame_relative"},
+    )
+
+    with pytest.raises(ValueError, match="trained with action_representation="):
+        _check(tmp_path, data_config)
+
+
+def test_missing_sidecar_refuses_a_chunk_relative_serve_config(tmp_path, caplog):
+    """Nothing records how a legacy checkpoint encodes actions, so chunk-relative cannot be assumed."""
+    with pytest.raises(ValueError, match="cannot be served as a chunk-relative policy"):
+        _check(tmp_path, _data_config(**_CHUNK_RELATIVE))
+
+    assert not caplog.records
+
+
+def test_chunk_relative_metadata_wins_over_a_stale_policy_metadata_value():
+    data_config = _data_config(**_CHUNK_RELATIVE)
+    config = _train_config(horizon=20, policy_metadata={"action_representation": "frame_relative"})
+
+    metadata = policy_config._policy_metadata(config, data_config)
+
+    assert metadata == _CHUNK_RELATIVE_RECORD
+
+
+@pytest.mark.parametrize("overrides", [{}, _FRAME_RELATIVE], ids=["rebased", "frame_relative"])
+def test_non_chunk_metadata_drops_a_stale_action_representation(overrides):
+    """Only a chunk-relative policy advertises one, so a stale YAML key must not reach a client."""
+    data_config = _data_config(**overrides)
+    config = _train_config(
+        horizon=data_config.xtac_umi_action_horizon,
+        policy_metadata={"robot": "flexiv", "action_representation": "chunk_relative"},
+    )
+
+    metadata = policy_config._policy_metadata(config, data_config)
+
+    assert "action_representation" not in metadata
+    assert metadata["robot"] == "flexiv"

@@ -1,9 +1,8 @@
 """Guards for the two XTac-UMI data config factories.
 
-Which factory a config names decides how an XTac-UMI checkpoint encodes actions, and
-nothing downstream re-derives that: a checkpoint served with the wrong one drives the
-robot with the wrong numbers. These tests pin both pipelines, the head-view wiring they
-share, and the retired name that must stay rejected.
+The data factory and action representation determine how a checkpoint encodes
+actions. These tests pin both pipelines, the head-view wiring they share, and
+the retired name that must stay rejected.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ _REBASED_EXAMPLES = (
     "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_head_1120_h100",
 )
 _FRAME_RELATIVE_EXAMPLES = (
-    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_h100", "Xense/xtac-umi-g1-pick-place-261119"),
+    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_h100", "Xense/xtac-umi-g1-pick-place-new-261211"),
     ("pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100", "Xense/xtac-umi-g1-pick-place-new-261211"),
 )
 
@@ -64,6 +63,7 @@ def test_rebased_keeps_the_absolute_state_pipeline(tmp_path, model_config):
     ]
     assert data_config.previous_state_keys == ()
     assert data_config.xtac_umi_policy == "rebased"
+    assert data_config.xtac_umi_action_representation is None
     assert data_config.xtac_umi_use_head_pose is False
     assert data_config.xtac_umi_action_horizon == model_config.action_horizon
 
@@ -95,6 +95,9 @@ def test_frame_relative_wires_the_anchor_pair(tmp_path, model_config):
     assert data_config.previous_state_keys == ("observation.state",)
     assert data_config.state_anchor == "episode_start"
     assert data_config.xtac_umi_policy == "frame_relative"
+    assert data_config.xtac_umi_action_representation == "frame_relative"
+    assert data_config.data_transforms.inputs[-1].action_representation == "frame_relative"
+    assert data_config.data_transforms.outputs[0].action_representation == "frame_relative"
     assert data_config.xtac_umi_use_head_pose is False
     assert data_config.xtac_umi_action_horizon == model_config.action_horizon
 
@@ -129,6 +132,30 @@ def test_frame_relative_rejects_an_unknown_anchor(tmp_path, model_config):
     factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo", state_anchor="first_frame")
     with pytest.raises(ValueError, match="state_anchor must be"):
         factory.create(tmp_path, model_config)
+
+
+def test_frame_relative_rejects_an_unknown_action_representation(tmp_path, model_config):
+    """YAML does not enforce the Literal, so an unknown representation must fail in create()."""
+    factory = _config.LeRobotXtacUmiFrameRelativeDataConfig(repo_id="Xense/demo", action_representation="absolute")
+    with pytest.raises(ValueError, match="action_representation must be"):
+        factory.create(tmp_path, model_config)
+
+
+def test_action_representation_round_trips_through_yaml():
+    config = _yaml_loader.loads(
+        """
+data:
+  type: LeRobotXtacUmiFrameRelativeDataConfig
+  repo_id: Xense/demo
+  action_representation: chunk_relative
+""",
+        name="chunk_xtac_umi",
+    )
+    assert config.data.action_representation == "chunk_relative"
+
+    dumped = _yaml_loader.dump(config)
+    assert "action_representation: chunk_relative" in dumped
+    assert _yaml_loader.loads(dumped, name="chunk_xtac_umi") == config
 
 
 @pytest.mark.parametrize(("use_head_pose", "action_dim"), [(False, 20), (True, 29)])
@@ -259,3 +286,21 @@ def test_frame_relative_examples_use_raw_hand_data(name, repo_id):
     assert config.data.use_head_pose is False
     assert config.data.use_head_camera is False
     assert config.model.action_horizon == 20
+
+
+def test_chunk_relative_example_loads_and_wires_both_transforms(tmp_path):
+    """The shipped chunk-relative config reaches the forward and the inverse transform."""
+    config = _config.get_config("pi05_base_xtac_umi_g1_pick_place_chunk_relative_1221_h100")
+
+    assert isinstance(config.data, _config.LeRobotXtacUmiFrameRelativeDataConfig)
+    assert config.data.action_representation == "chunk_relative"
+    assert config.data.state_anchor == "episode_start"
+    assert config.model.action_horizon == 50
+    assert config.data.use_head_pose is False
+    assert config.data.use_head_camera is False
+    data = config.data.create(tmp_path, config.model)
+    assert data.xtac_umi_action_horizon == 50
+    assert data.xtac_umi_policy == "frame_relative"
+    assert data.xtac_umi_action_representation == "chunk_relative"
+    assert data.data_transforms.inputs[-1].action_representation == "chunk_relative"
+    assert data.data_transforms.outputs[0].action_representation == "chunk_relative"
