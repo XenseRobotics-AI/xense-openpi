@@ -27,7 +27,7 @@ columns of the rotation matrix.
 | Training YAML `data.type` | Dataset | Client state |
 | --- | --- | --- |
 | `LeRobotXtacUmiRebasedDataConfig` | 20D Flexiv poses from offline rebasing, optionally mixed with robot data | Current frame |
-| `LeRobotXtacUmiFrameRelativeDataConfig` | 20D hands or 29D G1 recordings in their original frame | Anchor and current frame |
+| `LeRobotXtacUmiFrameRelativeDataConfig` | Raw 20D/29D UMI or a 20D chunk-relative merge in UMI TCP axes | Anchor and current frame |
 
 Choose one of the two data types above explicitly. For older frame-relative
 YAMLs, remove the three action mode switches and set the original `state_anchor`.
@@ -48,6 +48,7 @@ verified.
 | --- | --- | --- |
 | `action_space` | `xtac_umi` | Refuses anything else: this entry point builds the per-side-grouped 20D layout, and a different layout would drive the arms with gripper openings. |
 | `xtac_umi_policy` | `rebased` / `frame_relative` | Decides whether the state is one 20D frame or two (`[2, 20]`). An unknown value is refused rather than guessed. |
+| `action_representation` | `chunk_relative` when present | The server checks the encoding against the checkpoint and returns absolute targets. The client uses the same two-frame input for both relative encodings. |
 | `state_anchor` | `previous_frame` / `episode_start` | Which frame the model's state is relative to. Only meaningful for `frame_relative`; ignored (with a warning) for `rebased`. |
 | `use_head_pose` | `false` | Refuses `true`: that checkpoint consumes the 29D state (both hands plus a 9D headset pose) and the robot has no headset pose to report. |
 | `xtac_umi_use_head_camera` | bool | Must equal the client's `use_head_camera`. |
@@ -123,6 +124,55 @@ The dry run suppresses policy actions, but resetting the robot can still move
 it to the start pose. Check both hands' first target positions and orientations
 against their current poses. Dimensions 9 and 19 should be gripper openings
 in [0, 1]. Small first steps alone cannot establish the local axis mapping.
+
+## Train on raw UMI and forward-04 demonstrations
+
+Choose one recipe. Each YAML includes the exact merge, normalization and training
+commands to run from the repository root in `lerobot-xense`.
+
+| Training recipe | Training images | forward-04 client flags |
+| --- | --- | --- |
+| [Wrists only](../../configs/_examples/pi05_base_xtac_umi_g1_pick_place_chunk_relative_plus_real_1222_h100.yaml) | Left and right wrists | [`--args.run fwd04-chunk-relative`](runs/fwd04-chunk-relative.yaml) |
+| [Wrists and head](../../configs/_examples/pi05_base_xtac_umi_g1_pick_place_chunk_relative_plus_real_head_1222_h100.yaml) | Both wrists plus UMI `head_left` or robot `head` | [`--args.run fwd04-chunk-relative-head`](runs/fwd04-chunk-relative-head.yaml) |
+
+1. Set `HF_LEROBOT_HOME` to the directory containing both `Xense/` datasets.
+   Unset `OPENPI_LEROBOT_DATASET_ROOT` if it points to a different dataset.
+   Videos are hard-linked, so keep the sources and destination on one filesystem.
+2. Run the YAML's `merge_robot_dataset --chunk-relative` command directly on the
+   raw recording. Check that both datasets have the same frame rate and that
+   their single-task labels describe the same demonstration before using
+   `--task-prompt`. Without this option, task tables must match.
+3. Compute fresh normalization statistics and train with the selected config.
+   Sampling follows the frame counts in `meta/merge.json`. The head recipe
+   reads `observation.head_valid` and keeps the headset pose out of the state.
+
+The merge requires `tcp_frame_convention` set to `mirrored-v1` in the UMI
+`meta/info.json`. It keeps the first 20 dimensions of 20D, 29D or 41D recordings.
+Verify the forward-04 arm pair and coincident TCP origins described above.
+The merger converts the robot state and action orientations with the same
+`R_flexiv @ C` as the client. It preserves the recorded target timestamps.
+Each episode keeps its world frame. Training computes motion from the first
+state and expresses all 50 targets relative to the current observation.
+
+Serve with the **same** training config and its checkpoint. With `config` set
+as in the selected YAML and `checkpoint` pointing to the saved step, run
+
+```bash
+python scripts/serve_policy.py --port=8000 policy:checkpoint \
+    --policy.config="$config" --policy.dir="$checkpoint"
+```
+
+On the robot host, set `server` to the policy server address and choose the
+matching client preset. Both replan after 20 steps at 30 Hz with RTC off.
+**Reset can move the arms even in dry run.**
+
+```bash
+# Wrists only
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run fwd04-chunk-relative --args.host "$server"
+
+# Wrists and head
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main --args.run fwd04-chunk-relative-head --args.host "$server"
+```
 
 ## Re-based checkpoints
 

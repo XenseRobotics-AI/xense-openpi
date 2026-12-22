@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from examples.xtac_umi_bi_flexiv_rizon4_rt import gripper_frame
 from examples.xtac_umi_bi_flexiv_rizon4_rt import merge_robot_dataset as merge
 
 _POSE = ("x", "y", "z", "r1", "r2", "r3", "r4", "r5", "r6")
@@ -555,3 +556,187 @@ def test_failed_black_head_encoding_keeps_the_destination(tmp_path, monkeypatch)
         assert len(list(container.decode(video=0))) == max(UMI_LENGTHS)
     assert (dst / _HEAD_FILE_1).samefile(tmp_path / args.robot_repo_id / _HEAD_FILE_0)
     assert not list(dst.parent.glob(".dst-*"))
+
+
+_UMI_HEAD = "observation.images.head_left"
+_UMI29 = [*UMI_NAMES, *(f"head.{axis}" for axis in _POSE)]
+
+
+def _chunk_sources(tmp_path, *, names=_UMI29, robot_task="pick up the cube", with_head=False):
+    """Use the existing video fixtures, with proper rotations for testing absolute-target recovery."""
+    if with_head:
+        args = _head_sources(tmp_path, umi_has_head=True, umi_head_key=_UMI_HEAD, umi_head_width=48)
+        args = dataclasses.replace(args, umi_head_camera_key=_UMI_HEAD)
+    else:
+        args = merge.Args("Xense/umi", "Xense/robot", "Xense/dst", tmp_path)
+        _write_source(tmp_path / args.umi_repo_id, UMI_NAMES, UMI_LENGTHS, UMI_FILES, height=1080)
+        _write_source(
+            tmp_path / args.robot_repo_id, ROBOT_NAMES, ROBOT_LENGTHS, ROBOT_FILES, height=480, task=robot_task
+        )
+
+    umi = tmp_path / args.umi_repo_id
+    info = json.loads((umi / _INFO).read_text())
+    info["tcp_frame_convention"] = "mirrored-v1"
+    for key in merge.VECTOR_KEYS:
+        info["features"][key].update(shape=[len(names)], names=names)
+    (umi / _INFO).write_text(json.dumps(info))
+
+    for root, offsets in ((umi, (0, 10)), (tmp_path / args.robot_repo_id, (0, 9))):
+        frames = pd.read_parquet(root / _FRAMES)
+        for key in merge.VECTOR_KEYS:
+            values = np.stack(frames[key])
+            for start in offsets:
+                tcp = values[:, start : start + 9]
+                tcp[:] = gripper_frame.matrix_to_pose9(gripper_frame.pose9_to_matrix(tcp))
+            if root == umi:
+                values = np.pad(values, ((0, 0), (0, len(names) - 20)), constant_values=42)
+            frames[key] = list(values)
+        frames.to_parquet(root / _FRAMES)
+    return dataclasses.replace(args, chunk_relative=True)
+
+
+@pytest.mark.parametrize(
+    "names", [UMI_NAMES, _UMI29, [*_UMI29, *(f"v{i}" for i in range(12))]], ids=["20D", "29D", "41D"]
+)
+def test_chunk_relative_keeps_umi_hands_and_converts_robot_axes(tmp_path, names):
+    args = _chunk_sources(tmp_path, names=names)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    umi = pd.read_parquet(tmp_path / args.umi_repo_id / _FRAMES)
+    robot = pd.read_parquet(tmp_path / args.robot_repo_id / _FRAMES)
+    out = pd.read_parquet(dst / _FRAMES)
+    info = json.loads((dst / _INFO).read_text())
+    stats = json.loads((dst / "meta/stats.json").read_text())
+    episode = pd.read_parquet(dst / _EPISODES).iloc[len(UMI_LENGTHS)]
+    for key in merge.VECTOR_KEYS:
+        merged = np.stack(out[key])
+        assert merged.dtype == np.float32
+        assert info["features"][key]["shape"] == [20]
+        assert info["features"][key]["names"] == UMI_NAMES
+        np.testing.assert_array_equal(merged[: len(umi)], np.stack(umi[key])[:, :20])
+        actual = merged[len(umi) :]
+        raw = np.stack(robot[key])[:, [*range(9), 18, *range(9, 18), 19]]
+        fixed = [0, 1, 2, 9, 10, 11, 12, 19]
+        np.testing.assert_array_equal(actual[:, fixed], raw[:, fixed])
+        for tcp in (slice(0, 9), slice(10, 19)):
+            # UMI +X/+Y/+Z correspond to Flexiv +Z/+X/+Y on each hand.
+            expected = gripper_frame.pose9_to_matrix(raw[:, tcp])[:, :3, [2, 0, 1]]
+            np.testing.assert_allclose(gripper_frame.pose9_to_matrix(actual[:, tcp])[:, :3, :3], expected, atol=1e-6)
+        np.testing.assert_allclose(stats[key]["mean"], merged.mean(axis=0, dtype=np.float64))
+        np.testing.assert_allclose(
+            episode[f"stats/{key}/mean"], actual[: ROBOT_LENGTHS[0]].mean(axis=0, dtype=np.float64)
+        )
+
+    chunk = json.loads((dst / "meta/merge.json").read_text())["chunk_relative"]
+    assert chunk["umi_source_dim"] == len(names)
+    assert chunk["tcp_frame_convention"] == "mirrored-v1"
+    np.testing.assert_array_equal(chunk["umi_axes_in_flexiv"], gripper_frame.UMI_AXES_IN_FLEXIV)
+
+
+@pytest.mark.parametrize("with_head", [False, True])
+def test_chunk_relative_training_targets_round_trip_through_deployment(tmp_path, with_head):
+    from examples.xtac_umi_bi_flexiv_rizon4_rt import replay_trajectory
+    from examples.xtac_umi_bi_flexiv_rizon4_rt.policy_adapter import XtacUmiPolicyAdapter
+    import openpi.policies.xtac_umi_frame_relative_policy as frame_relative
+
+    args = _chunk_sources(tmp_path, with_head=with_head)
+    merge.main(args)
+    dst = tmp_path / args.dst_repo_id
+    out = pd.read_parquet(dst / _FRAMES)
+    assert (HEAD in json.loads((dst / _INFO).read_text())["features"]) == with_head
+    assert (merge.HEAD_VALID_KEY in out) == with_head
+    if with_head:
+        assert out[merge.HEAD_VALID_KEY].all()
+        assert json.loads((dst / "meta/merge.json").read_text())["head_camera"]["source_keys"] == {
+            "umi": _UMI_HEAD,
+            "robot": HEAD,
+        }
+
+    # Anchor at the first frame of the robot episode and predict four targets from its second frame.
+    merged = out.iloc[sum(UMI_LENGTHS) :]
+    pair = np.stack(merged["observation.state"].iloc[:2])
+    targets = np.stack(merged["action"].iloc[1:5])
+    robot = pd.read_parquet(tmp_path / args.robot_repo_id / _FRAMES)
+    order = merge.dim_order(UMI_NAMES, ROBOT_NAMES)
+    original_pair = np.stack(robot["observation.state"].iloc[:2])[:, order]
+    expected = np.stack(robot["action"].iloc[1:5])[:, order]
+    encode = frame_relative.XtacUmiFrameRelativePoses(action_representation="chunk_relative")
+    decode = frame_relative.XtacUmiFrameAbsolutePoses(action_representation="chunk_relative")
+    relative = encode({"state": pair, "actions": targets})["actions"]
+    np.testing.assert_allclose(replay_trajectory.decode_chunk(original_pair[1], relative), expected, atol=1e-5)
+
+    class Server:
+        def infer(self, obs):
+            np.testing.assert_allclose(obs["state"], pair, atol=1e-6)
+            assert ("head" in obs["images"]) == with_head
+            return decode({**encode(obs), "actions": relative})
+
+    client = XtacUmiPolicyAdapter(Server(), convert_tcp_axes=True, use_head_camera=with_head)
+    images = {key: np.zeros((8, 8, 3), dtype=np.uint8) for key in ("head", "left_wrist", "right_wrist")}
+    result = client.infer({"state": original_pair, "images": images})
+    np.testing.assert_allclose(result["actions"], expected, atol=1e-5)
+
+
+def test_chunk_relative_task_prompt_normalizes_single_task_labels(tmp_path):
+    args = _chunk_sources(tmp_path, robot_task="pick the cube up")
+    with pytest.raises(SystemExit, match="tasks differ"):
+        merge.main(args)
+    prompt = "pick up the cube"
+    merge.main(dataclasses.replace(args, task_prompt=prompt))
+    dst = tmp_path / args.dst_repo_id
+    assert pd.read_parquet(dst / "meta/tasks.parquet")["task_index"].to_dict() == {prompt: 0}
+    assert all(list(tasks) == [prompt] for tasks in pd.read_parquet(dst / _EPISODES)["tasks"])
+    np.testing.assert_array_equal(pd.read_parquet(dst / _FRAMES)["task_index"], 0)
+
+
+def test_task_prompt_requires_single_task_chunk_relative_sources(tmp_path):
+    args = dataclasses.replace(_chunk_sources(tmp_path), task_prompt="pick up the cube")
+    with pytest.raises(SystemExit, match="requires --chunk-relative"):
+        merge.main(dataclasses.replace(args, chunk_relative=False))
+    with pytest.raises(SystemExit, match="blank"):
+        merge.main(dataclasses.replace(args, task_prompt="   "))
+    pd.DataFrame({"task_index": [0, 1]}, index=["pick up the cube", "stack the cube"]).to_parquet(
+        tmp_path / args.umi_repo_id / "meta/tasks.parquet"
+    )
+    with pytest.raises(SystemExit, match="exactly one task"):
+        merge.main(args)
+
+
+@pytest.mark.parametrize("source", ["umi", "robot"])
+def test_chunk_relative_rejects_rebased_sources(tmp_path, source):
+    args = _chunk_sources(tmp_path)
+    (tmp_path / "Xense" / source / "meta/rebase.json").write_text("{}")
+    with pytest.raises(SystemExit, match=r"rebase\.json"):
+        merge.main(args)
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("missing", "tcp_frame_convention"),
+        ("flexiv", "tcp_frame_convention"),
+        ("reordered", "per-side-grouped"),
+        ("mismatch", "dims differ"),
+        ("unsupported", "20D, 29D or 41D"),
+        ("wrong_shape", "must contain 20D"),
+    ],
+)
+def test_chunk_relative_rejects_invalid_umi_metadata(tmp_path, problem, message):
+    args = _chunk_sources(tmp_path)
+    path = tmp_path / args.umi_repo_id / _INFO
+    info = json.loads(path.read_text())
+    if problem == "missing":
+        del info["tcp_frame_convention"]
+    elif problem == "flexiv":
+        info["tcp_frame_convention"] = "flexiv"
+    elif problem == "reordered":
+        info["features"]["action"]["names"][:2] = UMI_NAMES[1::-1]
+    elif problem == "mismatch":
+        info["features"]["action"]["shape"] = [20]
+    else:
+        for key in merge.VECTOR_KEYS:
+            info["features"][key].update(shape=[30] if problem == "unsupported" else [20], names=UMI_NAMES)
+    path.write_text(json.dumps(info))
+    with pytest.raises(SystemExit, match=message):
+        merge.main(args)
+    assert not (tmp_path / args.dst_repo_id).exists()

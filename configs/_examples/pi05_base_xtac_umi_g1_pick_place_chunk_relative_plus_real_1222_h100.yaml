@@ -1,0 +1,60 @@
+# Pi0.5 on 8 H100s, both wrists only.
+# Use raw mirrored-v1 UMI and forward-04 Flexiv data with coincident TCP origins.
+# Keep absolute hand poses on disk. Training measures state from episode start
+# and all 50 targets from the current observation. Grippers stay absolute.
+#
+# Run from the repository root. Set HF_LEROBOT_HOME to the cache containing Xense/.
+# Use --task-prompt only after verifying that both sources show the same single task.
+#   conda activate lerobot-xense
+#   python -m examples.xtac_umi_bi_flexiv_rizon4_rt.merge_robot_dataset \
+#       --umi-repo-id Xense/xtac-umi-g1-pick-place-new-261211 \
+#       --robot-repo-id Xense/pick-place-1119 \
+#       --dst-repo-id Xense/xtac-umi-g1-pick-place-new-261211-chunk-relative-plus-real-1119 \
+#       --chunk-relative \
+#       --task-prompt "pick the yellow cube and the purple cube into the box."
+#
+# Compute separate normalization statistics for this mixed dataset.
+#   config=pi05_base_xtac_umi_g1_pick_place_chunk_relative_plus_real_1222_h100
+#   python scripts/compute_norm_stats.py --config-name "$config" --skip-hub-sync
+#   XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 python scripts/train.py "$config" --exp-name=chunk_relative_plus_real_1222
+lr_schedule:
+  type: CosineDecaySchedule
+  warmup_steps: 1000
+  peak_lr: 2.5e-5
+  decay_steps: 40000
+  decay_lr: 2.5e-6
+model:
+  type: Pi0Config
+  pi05: true
+  batch_image_views: true
+  max_token_len: 128
+  discrete_state_input: true
+  enable_training_time_rtc: false
+  action_horizon: 50
+weight_loader:
+  type: CheckpointWeightLoader
+  params_path: gs://openpi-assets/checkpoints/pi05_base/params
+data:
+  type: LeRobotXtacUmiFrameRelativeDataConfig
+  repo_id: Xense/xtac-umi-g1-pick-place-new-261211-chunk-relative-plus-real-1119
+  use_head_pose: false
+  # Wrist-only: base_0_rgb stays masked out, so no head video and no validity column.
+  use_head_camera: false
+  state_anchor: episode_start
+  action_representation: chunk_relative
+  base_config:
+    tactile: false
+    prompt_from_task: true
+    video_backend: pyav
+  # Fallback for inference, matching the single task in meta/tasks.parquet.
+  default_prompt: pick the yellow cube and the purple cube into the box.
+ema_decay: null
+batch_size: 256
+num_workers: 64
+fsdp_devices: 8
+num_train_steps: 40000
+save_interval: 10000
+keep_period: 10000
+log_interval: 100
+strict_batch_order: false
+project_name: xense-openpi-hubo

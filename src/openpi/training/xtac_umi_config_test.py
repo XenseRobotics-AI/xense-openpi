@@ -25,8 +25,8 @@ _REBASED_EXAMPLES = (
     "pi05_base_xtac_umi_g1_pick_place_fwd04_plus_real_head_1120_h100",
 )
 _FRAME_RELATIVE_EXAMPLES = (
-    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_h100", "Xense/xtac-umi-g1-pick-place-new-261211"),
-    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100", "Xense/xtac-umi-g1-pick-place-new-261211"),
+    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_1211_h100", 20),
+    ("pi05_base_xtac_umi_g1_pick_place_frame_relative_1219_h100", 50),
 )
 
 _FACTORIES = (
@@ -277,28 +277,47 @@ def test_rebased_examples_name_the_rebased_factory(name):
     assert isinstance(config.data, _config.LeRobotXtacUmiRebasedDataConfig)
 
 
-@pytest.mark.parametrize(("name", "repo_id"), _FRAME_RELATIVE_EXAMPLES)
-def test_frame_relative_examples_use_raw_hand_data(name, repo_id):
+@pytest.mark.parametrize(("name", "horizon"), _FRAME_RELATIVE_EXAMPLES)
+def test_frame_relative_examples_use_raw_hand_data(name, horizon):
     config = _config.get_config(name)
     assert isinstance(config.data, _config.LeRobotXtacUmiFrameRelativeDataConfig)
-    assert config.data.repo_id == repo_id
+    assert config.data.repo_id == "Xense/xtac-umi-g1-pick-place-new-261211"
     assert config.data.state_anchor == "episode_start"
     assert config.data.use_head_pose is False
     assert config.data.use_head_camera is False
-    assert config.model.action_horizon == 20
+    assert config.model.action_horizon == horizon
 
 
-def test_chunk_relative_example_loads_and_wires_both_transforms(tmp_path):
-    """The shipped chunk-relative config reaches the forward and the inverse transform."""
-    config = _config.get_config("pi05_base_xtac_umi_g1_pick_place_chunk_relative_1221_h100")
-
+@pytest.mark.parametrize(
+    ("name", "repo_id", "use_head"),
+    [
+        ("pi05_base_xtac_umi_g1_pick_place_chunk_relative_1221_h100", "Xense/xtac-umi-g1-pick-place-new-261211", False),
+        (
+            "pi05_base_xtac_umi_g1_pick_place_chunk_relative_plus_real_1222_h100",
+            "Xense/xtac-umi-g1-pick-place-new-261211-chunk-relative-plus-real-1119",
+            False,
+        ),
+        (
+            "pi05_base_xtac_umi_g1_pick_place_chunk_relative_plus_real_head_1222_h100",
+            "Xense/xtac-umi-g1-pick-place-new-261211-chunk-relative-plus-real-1119-head",
+            True,
+        ),
+    ],
+)
+def test_chunk_relative_examples_load_and_wire_both_transforms(tmp_path, name, repo_id, use_head):
+    config = _config.get_config(name)
     assert isinstance(config.data, _config.LeRobotXtacUmiFrameRelativeDataConfig)
+    assert config.data.repo_id == repo_id
     assert config.data.action_representation == "chunk_relative"
     assert config.data.state_anchor == "episode_start"
     assert config.model.action_horizon == 50
     assert config.data.use_head_pose is False
-    assert config.data.use_head_camera is False
+    assert config.data.use_head_camera is use_head
+
     data = config.data.create(tmp_path, config.model)
+    assert data.previous_state_keys == ("observation.state",)
+    assert data.required_video_keys == (("observation.images.head",) if use_head else ())
+    assert data.required_scalar_keys == (("observation.head_valid",) if use_head else ())
     assert data.xtac_umi_action_horizon == 50
     assert data.xtac_umi_policy == "frame_relative"
     assert data.xtac_umi_action_representation == "chunk_relative"

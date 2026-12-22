@@ -28,13 +28,9 @@ def _change_basis(frames: np.ndarray, basis: np.ndarray, *, name: str) -> np.nda
     if frames.dtype.kind != "f" or not np.all(np.isfinite(frames)):
         raise ValueError(f"{name} must contain finite floating-point values")
 
-    # The RTC prefix can be a view into the broker's live queue.
-    converted = frames.copy()
-    for tcp in (slice(0, 9), slice(10, 19)):
-        matrix = gripper_frame.pose9_to_matrix(frames[:, tcp])
-        matrix[:, :3, :3] = matrix[:, :3, :3] @ basis
-        converted[:, tcp] = gripper_frame.matrix_to_pose9(matrix)
-    return converted
+    # The RTC prefix can be a view into the broker's live queue, so the shared helper
+    # converts a copy and leaves the caller's frames alone.
+    return gripper_frame.change_tcp_basis(frames, basis)
 
 
 class XtacUmiPolicyAdapter(_base_policy.BasePolicy):

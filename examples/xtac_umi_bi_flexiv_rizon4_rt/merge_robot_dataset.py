@@ -1,19 +1,24 @@
-"""Append a real-robot recording to a re-based XTac-UMI dataset.
+"""Append a forward-04 Flexiv recording to an XTac-UMI dataset.
 
-``rebase_umi_dataset`` puts handheld UMI episodes into the Flexiv arms' frames, so they
-can be trained on together with real bimanual Flexiv episodes of the same task. A training
-config reads one repo id, so this script writes one LeRobot v3 dataset: the UMI episodes
-first, with their indices unchanged, then the robot episodes.
+The output is one LeRobot v3 dataset. The UMI episodes keep their original indices,
+followed by the robot episodes. Both sources must record the same task at the same fps.
+
+By default, use the output of ``rebase_umi_dataset``. Both sources already use Flexiv TCP
+axes, so only the robot feature order changes.
+
+With ``--chunk-relative``, use a raw UMI recording marked ``mirrored-v1`` in the top-level
+``tcp_frame_convention`` of ``meta/info.json``. Keep the first 20 hand dimensions and rotate
+the robot TCP axes into the recording convention. This assumes coincident TCP origins on
+forward-04. All poses stay absolute on disk. The training transform computes relative
+poses within each episode. Use ``--task-prompt`` only for two descriptions of the same task.
 
 The two sources order the same 20 state/action dims differently::
 
     UMI    [left_tcp(9), left_gripper.pos, right_tcp(9), right_gripper.pos]
     robot  [left_tcp(9), right_tcp(9), left_gripper.pos, right_gripper.pos]
 
-``LeRobotXtacUmiRebasedDataConfig`` reads the UMI order, so the robot dims are moved into it.
-Each dim is found by its feature name in ``meta/info.json``, and the two sources must have
-the same names. The robot values are not changed otherwise: they are true robot poses,
-so there is nothing to re-base.
+Both training configs use the UMI order. Robot dimensions are matched by feature name
+in ``meta/info.json``.
 
 Only what training reads is kept: ``observation.state``, ``action``, the index, timestamp
 and task columns, and the two wrist cameras. Statistics of state and action are rebuilt
@@ -51,6 +56,7 @@ import numpy as np
 import pandas as pd
 import tyro
 
+from examples.xtac_umi_bi_flexiv_rizon4_rt import gripper_frame
 from examples.xtac_umi_bi_flexiv_rizon4_rt import rebase_umi_dataset as rebase
 
 logger = logging.getLogger(__name__)
@@ -68,11 +74,15 @@ UMI_NAMES = [
     *(f"right_tcp.{axis}" for axis in TCP_AXES),
     "right_gripper.pos",
 ]
+# Raw recordings declare this in meta/info.json; chunk-relative merging needs it.
+CHUNK_RELATIVE_CONVENTION = "mirrored-v1"
+# rebase_umi_dataset.py writes this; its poses are already in the arm frame.
+REBASE_PROVENANCE = pathlib.Path("meta/rebase.json")
 
 
 @dataclasses.dataclass
 class Args:
-    # Output of rebase_umi_dataset: 20D per-side-grouped state/action.
+    # Rebased 20D dataset by default, or raw 20D/29D/41D UMI for --chunk-relative.
     umi_repo_id: str = "Xense/xtac-umi-g1-pick-place-261119-fwd04"
     # Real bimanual Flexiv recording of the same task.
     robot_repo_id: str = "Xense/pick-place-1119"
@@ -84,6 +94,12 @@ class Args:
     head_camera_key: str | None = None
     # Explicit UMI head video feature. Validates its format independently of the robot's.
     umi_head_camera_key: str | None = None
+    # Merge a raw mirrored-v1 UMI recording with forward-04 robot data for chunk-relative
+    # training: the robot's TCP orientations are converted into the recording's gripper axes.
+    # Assumes the forward-04 arm pair with coincident TCP origins.
+    chunk_relative: bool = False
+    # One prompt for both sources (chunk_relative only); each source must have exactly one task.
+    task_prompt: str | None = None
 
 
 @dataclasses.dataclass
@@ -254,17 +270,34 @@ def _write_black_head_video(path: pathlib.Path, spec: _HeadVideoSpec, length: in
         raise SystemExit(f"Could not encode and verify black head video {path}: {error}") from error
 
 
-def _vectors(source: Source, key: str) -> np.ndarray:
+def _vectors(source: Source, key: str, dim: int = rebase.HAND_DIM) -> np.ndarray:
     values = np.stack(source.data[key].to_numpy())
-    if values.shape[1:] != (rebase.HAND_DIM,) or values.dtype != np.float32:
-        raise SystemExit(f"{source.root}: {key} must contain 20D float32 vectors")
+    if values.shape[1:] != (dim,) or values.dtype != np.float32:
+        raise SystemExit(f"{source.root}: {key} must contain {dim}D float32 vectors")
     return values
+
+
+def _raw_umi_dim(source: Source) -> int:
+    """Validate both declarations before dropping headset pose and velocity columns."""
+    features = source.info["features"]
+    shape = features["observation.state"].get("shape")
+    if shape != features["action"].get("shape"):
+        raise SystemExit(f"{source.root}: state and action dims differ")
+    if not isinstance(shape, list) or len(shape) != 1 or shape[0] not in rebase.SOURCE_DIMS:
+        raise SystemExit(f"{source.root}: expected 20D, 29D or 41D UMI vectors, got {shape}")
+    for key in VECTOR_KEYS:
+        names = features[key].get("names") or []
+        if len(names) != shape[0] or names[: rebase.HAND_DIM] != UMI_NAMES:
+            raise SystemExit(f"{source.root}: {key} requires the 20D per-side-grouped layout first, got {names}")
+    return shape[0]
 
 
 def main(args: Args) -> None:
     head_key = args.head_camera_key
     if args.umi_head_camera_key is not None and head_key is None:
         raise SystemExit("--umi-head-camera-key requires --head-camera-key")
+    if args.task_prompt is not None and not args.chunk_relative:
+        raise SystemExit("--task-prompt requires --chunk-relative")
     home_root = args.lerobot_home or pathlib.Path(
         os.environ.get("HF_LEROBOT_HOME", pathlib.Path.home() / ".cache/huggingface/lerobot")
     )
@@ -280,21 +313,63 @@ def main(args: Args) -> None:
         raise SystemExit(f"{dst} exists; pass --overwrite to replace it.")
     umi, robot = load_source(umi_root), load_source(robot_root)
 
+    umi_dim = rebase.HAND_DIM
+    if args.chunk_relative:
+        for source in (umi, robot):
+            if (source.root / REBASE_PROVENANCE).exists():
+                raise SystemExit(
+                    f"{source.root}: {REBASE_PROVENANCE} marks a re-based dataset; chunk-relative merging "
+                    "needs the raw recording and the robot's own poses."
+                )
+        convention = umi.info.get("tcp_frame_convention")
+        if convention != CHUNK_RELATIVE_CONVENTION:
+            raise SystemExit(
+                f"{umi.root}: meta/info.json must declare tcp_frame_convention "
+                f"{CHUNK_RELATIVE_CONVENTION!r}; got {convention!r}"
+            )
+        umi_dim = _raw_umi_dim(umi)
+
     if umi.info["fps"] != robot.info["fps"]:
         raise SystemExit(f"fps differs: UMI {umi.info['fps']}, robot {robot.info['fps']}")
-    if umi.tasks != robot.tasks:
+
+    prompt = None
+    if args.task_prompt is not None:
+        prompt = args.task_prompt.strip()
+        if not prompt:
+            raise SystemExit("--task-prompt must not be blank")
+        if len(umi.tasks) != 1 or len(robot.tasks) != 1:
+            raise SystemExit(
+                f"--task-prompt needs exactly one task per source.\n  UMI:   {umi.tasks}\n  robot: {robot.tasks}"
+            )
+    elif umi.tasks != robot.tasks:
         raise SystemExit(f"The tasks differ.\n  UMI:   {umi.tasks}\n  robot: {robot.tasks}")
+
     order = {
-        key: dim_order(umi.info["features"][key]["names"], robot.info["features"][key]["names"]) for key in VECTOR_KEYS
+        key: dim_order(
+            UMI_NAMES if args.chunk_relative else umi.info["features"][key]["names"],
+            robot.info["features"][key]["names"],
+        )
+        for key in VECTOR_KEYS
     }
 
-    # ---- frames: the UMI rows as they are, then the robot rows with their dims regrouped
+    # ---- frames: both domains in the same 20D hand layout, with absolute targets
+    columns = [*VECTOR_KEYS, *FRAME_COLUMNS]
+    umi_data = umi.data[columns].copy()
     robot_data = robot.data.copy()
     for key in VECTOR_KEYS:
-        robot_data[key] = list(_vectors(robot, key)[:, order[key]])
+        hands = _vectors(umi, key, umi_dim)[:, : rebase.HAND_DIM]
+        values = _vectors(robot, key)[:, order[key]]
+        if args.chunk_relative:
+            if not np.isfinite(hands).all() or not np.isfinite(values).all():
+                raise SystemExit(f"{key} contains non-finite hand values")
+            umi_data[key] = list(hands)
+            # State and action are both absolute Flexiv poses, so both change axes.
+            values = gripper_frame.change_tcp_basis(values, gripper_frame.UMI_AXES_IN_FLEXIV)
+        robot_data[key] = list(values)
     robot_data["episode_index"] += len(umi.episodes)
-    columns = [*VECTOR_KEYS, *FRAME_COLUMNS]
-    out = pd.concat([umi.data[columns], robot_data[columns]], ignore_index=True)
+    out = pd.concat([umi_data, robot_data[columns]], ignore_index=True)
+    if prompt is not None:
+        out["task_index"] = 0
     out["index"] = np.arange(len(out))
 
     explicit_umi_head = args.umi_head_camera_key is not None
@@ -403,13 +478,15 @@ def main(args: Args) -> None:
         *(f"videos/{key}/{field}" for key in video_keys for field in VIDEO_FIELDS),
     ]
     episodes = pd.concat([umi_episodes[kept], robot_episodes[kept]], ignore_index=True)
+    if prompt is not None:
+        episodes["tasks"] = [[prompt]] * len(episodes)
     episodes["dataset_to_index"] = np.cumsum(episodes["length"].to_numpy())
     episodes["dataset_from_index"] = episodes["dataset_to_index"] - episodes["length"]
     for column in ("data/chunk_index", "data/file_index", "meta/episodes/chunk_index", "meta/episodes/file_index"):
         episodes[column] = 0
     stats = {}
     for key in VECTOR_KEYS:
-        values = np.concatenate((_vectors(umi, key), np.stack(robot_data[key].to_numpy()))).astype(np.float64)
+        values = np.stack(out[key].to_numpy()).astype(np.float64)
         stats[key] = rebase._stats(values)
         per_episode = [
             rebase._stats(values[start:stop])
@@ -420,6 +497,11 @@ def main(args: Args) -> None:
 
     info = dict(umi.info)
     info["features"] = {key: feature for key, feature in umi.info["features"].items() if key in (*columns, *VIDEO_KEYS)}
+    if args.chunk_relative:
+        for key in VECTOR_KEYS:
+            info["features"][key] = {**info["features"][key], "shape": [rebase.HAND_DIM], "names": UMI_NAMES}
+    if prompt is not None:
+        info["total_tasks"] = 1
     if head_key is not None:
         info["features"][head_key] = robot.info["features"][head_key]
         info["features"][HEAD_VALID_KEY] = {"dtype": "bool", "shape": [1], "names": None}
@@ -439,6 +521,16 @@ def main(args: Args) -> None:
     }
     if head_provenance is not None:
         provenance["head_camera"] = head_provenance
+    if args.chunk_relative:
+        provenance["chunk_relative"] = {
+            "umi_source_dim": umi_dim,
+            "tcp_frame_convention": CHUNK_RELATIVE_CONVENTION,
+            "umi_axes_in_flexiv": gripper_frame.UMI_AXES_IN_FLEXIV.tolist(),
+            "robot": "forward-04 arm pair, coincident TCP origins",
+        }
+        if prompt is not None:
+            provenance["chunk_relative"]["task_prompt"] = prompt
+            provenance["chunk_relative"]["source_tasks"] = {"umi": umi.tasks, "robot": robot.tasks}
 
     # ---- stage next to the destination so a failed write or video link leaves the old dataset alone.
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -448,7 +540,13 @@ def main(args: Args) -> None:
         out.to_parquet(staging / "data/chunk-000/file-000.parquet", index=False)
         (staging / "meta/episodes/chunk-000").mkdir(parents=True)
         episodes.to_parquet(staging / "meta/episodes/chunk-000/file-000.parquet", index=False)
-        shutil.copy2(umi.root / "meta/tasks.parquet", staging / "meta/tasks.parquet")
+        if prompt is None:
+            shutil.copy2(umi.root / "meta/tasks.parquet", staging / "meta/tasks.parquet")
+        else:
+            tasks = pd.read_parquet(umi.root / "meta/tasks.parquet")
+            pd.DataFrame({"task_index": [0]}, index=pd.Index([prompt], name=tasks.index.name)).to_parquet(
+                staging / "meta/tasks.parquet"
+            )
         (staging / "meta/info.json").write_text(json.dumps(info, indent=4))
         (staging / "meta/stats.json").write_text(json.dumps(stats, indent=4))
         (staging / "meta/merge.json").write_text(json.dumps(provenance, indent=2))

@@ -312,20 +312,38 @@ def test_check_args_accepts_the_defaults_and_the_decoupled_mode():
     main.check_args(main.Args(action_hz=60.0, frame_relative_poses=True, state_anchor="episode_start"))
 
 
-def test_frame_relative_run_file_loads_and_matches_the_server(stack):
-    args = main._run_config.load_defaults(main.Args, main.RUNS_DIR, ["--args.run", "frame-relative"])
+@pytest.mark.parametrize(
+    ("run", "use_head", "server_settings"),
+    [
+        ("frame-relative", False, {"action_horizon": 20}),
+        ("fwd04-chunk-relative", False, {"action_representation": "chunk_relative"}),
+        ("fwd04-chunk-relative-head", True, {"action_representation": "chunk_relative"}),
+    ],
+)
+def test_frame_relative_run_file_loads_and_matches_the_server(stack, run, use_head, server_settings):
+    args = main._run_config.load_defaults(main.Args, main.RUNS_DIR, ["--args.run", run])
     main.check_args(args)
+    assert args.robot_recipe == "forward-04"
+    assert args.dry_run is True
+    assert args.rtc_enabled is False
     assert args.frame_relative_poses is True
     assert args.state_anchor == "episode_start"
     assert args.action_horizon == 20
 
-    stack.server.get_server_metadata.return_value = {**_SERVER_METADATA, "action_horizon": 20}
+    stack.server.get_server_metadata.return_value = {
+        **_SERVER_METADATA,
+        **server_settings,
+        "xtac_umi_use_head_camera": use_head,
+    }
     main.main(args)
 
     kwargs = stack.environment.call_args.kwargs
     assert kwargs["send_previous_state"] is True
     assert kwargs["state_anchor"] == "episode_start"
+    assert kwargs["use_head_camera"] is use_head
+    assert stack.adapter.call_args.kwargs["use_head_camera"] is use_head
     assert stack.adapter.call_args.kwargs["convert_tcp_axes"] is True
+    assert stack.chunk.call_args.kwargs["action_horizon"] == 20
 
 
 def test_frame_relative_run_file_has_no_gripper_conversion_key():
