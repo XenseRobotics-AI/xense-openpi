@@ -1,10 +1,4 @@
-"""Tests for the open-loop and chunk-relative UMI replay.
-
-The plan is executed verbatim by the arms, so pin what it must guarantee: it starts
-at the arms' own pose, preserves the recorded motion up to the estimated yaw, refuses
-episodes that were not started the way the arms start, and re-anchors a chunk only as
-far as the arms actually are.
-"""
+"""Offline tests for rebase and chunk-relative replay with measured and planned anchors."""
 
 import json
 
@@ -81,16 +75,18 @@ class _FakeArms:
     """A bench that reports exactly the last target it was sent.
 
     ``offset`` is added to the state read at the moment ``offset_after_sends`` targets
-    have gone out, which is how a chunk boundary sees an arm that is not where the plan
+    have gone out, and ``turn`` rotates one TCP of that same read by that many degrees
+    about world z, which is how a chunk boundary sees an arm that is not where the plan
     left it; every later read reports the last target again. ``on_send`` runs after each
     target, for stopping or jamming mid-run.
     """
 
-    def __init__(self, home: np.ndarray, *, offset=None, offset_after_sends: int = 0, clock=None) -> None:
+    def __init__(self, home: np.ndarray, *, offset=None, offset_after_sends: int = 0, turn=None, clock=None) -> None:
         self._home = np.array(home, dtype=np.float64)
         self._last = self._home.copy()
         self._offset = None if offset is None else np.asarray(offset, dtype=np.float64)
         self._offset_after_sends = offset_after_sends
+        self._turn = turn
         self._clock = clock
         self.rt_moving = False
         self.resets = 0
@@ -108,8 +104,11 @@ class _FakeArms:
         self.reads += 1
         self.reads_at.append(len(self.sent))
         state = self._last.copy()
-        if self._offset is not None and len(self.sent) == self._offset_after_sends:
-            state = state + self._offset
+        if len(self.sent) == self._offset_after_sends:
+            if self._offset is not None:
+                state = state + self._offset
+            if self._turn is not None:
+                state = _turned(state, *self._turn)
         return {"state": state}
 
     def apply_action(self, action: dict) -> None:
@@ -127,6 +126,15 @@ def _offset(meters: float) -> np.ndarray:
     offset = np.zeros(20)
     offset[LEFT.start] = meters
     return offset
+
+
+def _turned(state: np.ndarray, tcp: slice, deg: float) -> np.ndarray:
+    """The same state with one TCP turned by ``deg`` about world z, a lagging wrist."""
+    turned = state.copy()
+    matrix = gripper_frame.pose9_to_matrix(state[tcp])
+    matrix[:3, :3] = _rot("z", deg) @ matrix[:3, :3]
+    turned[tcp] = gripper_frame.matrix_to_pose9(matrix)
+    return turned
 
 
 class _FakeClock:
@@ -501,11 +509,12 @@ def test_a_stop_requested_during_connect_never_touches_the_arms():
     assert replay.stop_reason == "stop requested"
 
 
-def test_the_first_two_commands_are_one_period_apart(monkeypatch):
+@pytest.mark.parametrize("anchor_mode", ["measured", "planned"])
+def test_the_first_two_commands_are_one_period_apart(monkeypatch, anchor_mode):
     clock = _FakeClock()
     monkeypatch.setattr(umi_replay, "time", clock)
     arms = _FakeArms(_home(), clock=clock)
-    replay = umi_replay.UmiReplay(_chunk_episode(120, fps=30.0), replay_mode="chunk_relative")
+    replay = umi_replay.UmiReplay(_chunk_episode(120, fps=30.0), replay_mode="chunk_relative", anchor_mode=anchor_mode)
 
     replay.run(arms, dry_run=False)
 
@@ -567,11 +576,78 @@ def test_the_saved_trajectory_keeps_the_planned_and_the_measured_side(tmp_path):
     assert saved["times"].shape == (120,)
     np.testing.assert_allclose(saved["home"], _home())
     assert saved["replay_mode"] == "chunk_relative"
+    assert saved["anchor_mode"] == "measured"
     assert saved["action_horizon"] == 50
     np.testing.assert_array_equal(saved["segment_starts"], [0, 50, 100])
     assert saved["segment_anchors"].shape == (3, 20)
     assert saved["segment_previous"].shape == (3, 20)
     np.testing.assert_allclose(saved["segment_anchors"][1] - saved["segment_previous"][1], _offset(0.005), atol=1e-6)
+
+
+# ------------------------------------------------------- anchor_mode, same bench
+
+
+def test_an_unknown_anchor_mode_and_planned_on_rebase_are_rejected():
+    states = _moved(_umi_start(), [0.10, 0.0, 0.0], np.eye(3), steps=10)
+    with pytest.raises(ValueError, match="anchor_mode"):
+        umi_replay.UmiReplay(_episode(states), anchor_mode="preview")
+    # rebase is the default mode and has no chunk anchor to preview.
+    with pytest.raises(ValueError, match="planned anchoring"):
+        umi_replay.UmiReplay(_episode(states), anchor_mode="planned")
+
+
+@pytest.mark.parametrize(
+    ("speed", "boundary", "segment", "total"),
+    [(1.0, 50, 1, 120), (0.75, 67, 1, 161), (0.75, 134, 2, 161), (0.25, 400, 2, 480)],
+)
+def test_planned_preserves_targets_despite_boundary_errors(monkeypatch, tmp_path, speed, boundary, segment, total):
+    monkeypatch.setattr(umi_replay, "time", _FakeClock())
+    arms = _FakeArms(_home(), offset=_offset(0.005), turn=(LEFT, 3.0), offset_after_sends=boundary)
+    replay = umi_replay.UmiReplay(
+        _chunk_episode(120), replay_mode="chunk_relative", anchor_mode="planned", action_horizon=50, speed_scale=speed
+    )
+    replay.run(arms, dry_run=False)
+
+    # Even at 0.75x, where 50/50/20 source actions give 67/67/27 steps, no extra boundary step is sent.
+    assert len(arms.sent) == total
+    np.testing.assert_array_equal(np.stack(arms.sent), replay.plan.astype(np.float32))
+    saved = _save(replay, tmp_path, "planned.npz")
+    assert saved["anchor_mode"] == "planned"
+    np.testing.assert_array_equal(saved["segment_starts"], [0, 50, 100])
+    np.testing.assert_array_equal(saved["segment_previous"][segment], saved["sent"][boundary - 1])
+    np.testing.assert_array_equal(saved["segment_anchors"][segment], saved["states"][boundary])
+    poses = np.stack((saved["segment_previous"][segment, LEFT], saved["segment_anchors"][segment, LEFT]))
+    assert rebase.max_frame_steps(poses) == pytest.approx((0.005, 3.0), abs=1e-6)
+
+
+@pytest.mark.parametrize("deviation", [{"offset": _offset(0.020)}, {"turn": (LEFT, 10.0)}])
+def test_planned_stops_when_the_measured_start_is_over_the_limit(deviation):
+    arms = _FakeArms(_home(), offset_after_sends=50, **deviation)
+    replay = umi_replay.UmiReplay(
+        _chunk_episode(120), replay_mode="chunk_relative", action_horizon=50, anchor_mode="planned"
+    )
+
+    with pytest.raises(ValueError, match=r"action 50 .*stopping replay"):
+        replay.run(arms, dry_run=False)
+
+    assert len(arms.sent) == 50
+    assert arms.resets == 1
+    np.testing.assert_array_equal(np.stack(arms.sent), replay.plan.astype(np.float32)[:50])
+
+
+def test_a_requested_stop_in_planned_leaves_a_prefix_of_the_plan():
+    arms = _FakeArms(_home())
+    replay = umi_replay.UmiReplay(
+        _chunk_episode(120), replay_mode="chunk_relative", action_horizon=50, anchor_mode="planned"
+    )
+    arms.on_send = lambda count: replay.request_stop() if count == 30 else None
+
+    replay.run(arms, dry_run=False)
+
+    assert len(arms.sent) == 30
+    assert arms.resets == 2
+    assert replay.stop_reason == "stop requested"
+    np.testing.assert_array_equal(np.stack(arms.sent), replay.plan.astype(np.float32)[:30])
 
 
 def _save(replay: umi_replay.UmiReplay, directory, name: str):

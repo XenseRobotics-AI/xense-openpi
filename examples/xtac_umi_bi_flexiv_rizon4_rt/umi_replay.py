@@ -25,12 +25,12 @@ arm's. Both hands give an estimate; their mean is used and their disagreement is
 measure of how well that start-pose protocol was followed.
 
 ``chunk_relative`` cuts the episode into chunks of ``action_horizon`` recorded actions.
-Each chunk is encoded relative to the hand pose it starts from and decoded onto the TCP
-the arms actually report at that moment, so a chunk starts from where the arms are
-rather than from where they were planned to be. Nothing is anchored in a world frame,
-so there is no yaw to give and a given one is refused. A chunk whose measured start
-deviates from the previous chunk's last target by more than ``max_reanchor_m`` /
-``max_reanchor_deg`` stops the run instead of correcting it.
+Each chunk is encoded relative to the hand pose it starts from, so an explicit world
+yaw is refused. With ``anchor_mode="measured"`` (default), each chunk is decoded from
+the TCPs measured at its first step. With ``anchor_mode="planned"``, the arms follow
+the preview, which chains planned endpoints from home. In both modes the measured
+TCPs must be within ``max_reanchor_m`` and ``max_reanchor_deg`` of the previous target
+at each chunk start.
 
 Gripper dims pass through unchanged (normalized, 0 closed .. 1 open) in both modes.
 """
@@ -68,6 +68,7 @@ HAND_DIM = rebase.HAND_DIM
 _SIDES = (("left", rebase.LEFT_TCP), ("right", rebase.RIGHT_TCP))
 _GRIPPER_DIMS = (9, 19)
 _MODES = ("rebase", "chunk_relative")
+ANCHOR_MODES = ("measured", "planned")
 
 # Which axis of each end frame runs along the fingertips: x for XTac-UMI data,
 # z for the Flexiv driver.
@@ -182,18 +183,18 @@ def build_plan(episode: Episode, home: np.ndarray, yaw: float, speed_scale: floa
 class UmiReplay:
     """Replays one recorded episode on the arms, one target per control step.
 
-    Everything that does not need the robot is checked in the constructor, so a bad
-    episode or a bad flag costs nothing: the parameters, the recording rate, valid
-    poses, and tracker relocalizations in the source episode. What needs the arms is
-    checked in :meth:`run`, right after the reset and before the first target:
+    The constructor checks the parameters, recording rate, poses and tracker
+    relocalizations before connecting. After reset, :meth:`run` checks the full
+    preview against the initial TCPs before sending any target. It rejects
 
     * hands that did not start the way the arms do (the two yaw estimates disagree by
       more than ``max_yaw_spread_deg``, or a fingertip is too vertical to give one) —
       skipped when ``yaw_deg`` is given, and never taken in ``chunk_relative``;
-    * a target further than ``max_displacement_m`` from its arm's home;
-    * in ``chunk_relative``, a chunk whose measured start is further than
-      ``max_reanchor_m`` / ``max_reanchor_deg`` from the previous chunk's last target, or
-      a step over ``max_step_m`` / ``max_step_deg`` once the chunk boundary is included.
+    * a target further than ``max_displacement_m`` from its arm's home,
+    * in ``chunk_relative``, a step over ``max_step_m`` / ``max_step_deg``.
+
+    At each chunk start, both anchor modes also check the measured TCPs against
+    the previous target and recheck the chunk's reach and steps, including the boundary.
 
     A guard that trips raises: the arms stay where they are and the caller disconnects
     them. Only a run that ends normally or on a stop request resets.
@@ -204,6 +205,7 @@ class UmiReplay:
         episode: Episode,
         *,
         replay_mode: str = "rebase",
+        anchor_mode: str = "measured",
         action_horizon: int = 50,
         max_reanchor_m: float = 0.01,
         max_reanchor_deg: float = 5.0,
@@ -216,6 +218,7 @@ class UmiReplay:
     ) -> None:
         self._episode = episode
         self._replay_mode = replay_mode
+        self._anchor_mode = anchor_mode
         self._action_horizon = action_horizon
         self._max_reanchor_m = max_reanchor_m
         self._max_reanchor_deg = max_reanchor_deg
@@ -243,6 +246,10 @@ class UmiReplay:
     def _validate_parameters(self) -> None:
         if self._replay_mode not in _MODES:
             raise ValueError(f"replay_mode must be one of {', '.join(_MODES)}, got {self._replay_mode!r}")
+        if self._anchor_mode not in ANCHOR_MODES:
+            raise ValueError(f"anchor_mode must be one of {', '.join(ANCHOR_MODES)}, got {self._anchor_mode!r}")
+        if self._anchor_mode == "planned" and self._replay_mode != "chunk_relative":
+            raise ValueError("planned anchoring requires replay_mode='chunk_relative'")
         horizon = self._action_horizon
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
             raise ValueError(f"action_horizon must be a positive integer, got {horizon!r}")
@@ -299,6 +306,7 @@ class UmiReplay:
 
     def _reset_run_state(self) -> None:
         self._plan: np.ndarray | None = None
+        self._planned_chunks: list[np.ndarray] = []
         self._home: np.ndarray | None = None
         self._yaw = 0.0
         self._stop_reason: str | None = None
@@ -334,9 +342,9 @@ class UmiReplay:
         ``apply_action({"actions": ...})`` and ``rt_moving``. Disconnecting is the caller's job.
         With ``dry_run`` nothing is sent: the plan is still built from the arms' real start
         TCPs, and in ``chunk_relative`` the later chunks are anchored on the planned end of
-        the chunk before them. The arms are reset again when the run ends, normally or
-        because a stop was requested; a guard that trips raises instead and leaves the
-        arms where they are, for the caller to disconnect.
+        the chunk before them. With ``anchor_mode='planned'`` these same targets are
+        dispatched on a live run. Normal completion and stop requests reset the arms.
+        A guard failure raises and leaves disconnecting to the caller.
         """
         self._reset_run_state()
         # The CLI installs stop handlers before connecting the robot.
@@ -367,9 +375,10 @@ class UmiReplay:
         """Write the planned and the measured trajectory to an ``.npz`` for offline analysis.
 
         ``plan`` is what the pre-check built from the arms' start TCPs and ``sent`` what went
-        out (the same in ``rebase``, re-anchored in ``chunk_relative``). ``states[k]`` is the
-        robot state read just before ``sent[k]`` was sent, so ``states[k + 1]`` is the
-        response to ``sent[k]``.
+        out. Only measured anchoring adjusts the targets during execution.
+        ``anchor_mode`` is empty for ``rebase``. ``segment_anchors`` always records the
+        measured states at chunk starts. ``states[k]`` is the robot state read just
+        before ``sent[k]`` was sent, so ``states[k + 1]`` is the response to ``sent[k]``.
         """
         if self._plan is None or self._home is None:
             return
@@ -386,6 +395,7 @@ class UmiReplay:
             fps=self._episode.fps,
             umi_start=self._episode.states[0],
             replay_mode=self._replay_mode,
+            anchor_mode=self._anchor_mode if self._replay_mode == "chunk_relative" else "",
             action_horizon=self._action_horizon,
             segment_starts=np.asarray(self._segment_starts, dtype=np.int64),
             segment_anchors=(np.stack(self._segment_anchors) if self._segment_anchors else np.zeros((0, HAND_DIM))),
@@ -449,7 +459,7 @@ class UmiReplay:
         return chunks
 
     def _start_pose(self, anchor: np.ndarray, source_index: int) -> np.ndarray:
-        """The measured TCP with the recorded gripper openings of the chunk's first frame."""
+        """The anchor TCPs with the recorded gripper openings of the chunk's first frame."""
         start = np.array(anchor, dtype=np.float64)
         for dim in _GRIPPER_DIMS:
             start[dim] = self._episode.states[source_index][dim]
@@ -516,9 +526,14 @@ class UmiReplay:
             anchor = targets[-1].copy()
         logger.info(
             f"chunk_relative: {len(chunks)} chunk(s) of up to {self._action_horizon} recorded actions, "
-            "previewed on the planned end of the previous chunk"
+            f"previewed on the planned end of the previous chunk (anchor_mode {self._anchor_mode})"
         )
-        return np.concatenate(chunks, axis=0)
+        plan = np.concatenate(chunks, axis=0)
+        if self._anchor_mode == "planned":
+            # Keep views into the plan at the actual resampled boundaries, including a short tail.
+            ends = np.cumsum([len(chunk) for chunk in chunks])
+            self._planned_chunks = np.split(plan, ends[:-1])
+        return plan
 
     def _log_home(self, home: np.ndarray) -> None:
         start = self._episode.states[0]
@@ -561,9 +576,12 @@ class UmiReplay:
                 f"{side} TCP at action {source_index} is {step_m * 1000:.1f} mm / {step_deg:.1f} deg from {reference}"
             )
             if step_m > self._max_reanchor_m or step_deg > self._max_reanchor_deg:
+                consequence = (
+                    "stopping instead of re-anchoring" if self._anchor_mode == "measured" else "stopping replay"
+                )
                 raise ValueError(
                     f"{error} (limits {self._max_reanchor_m * 1000:g} mm / {self._max_reanchor_deg:g} deg), "
-                    "stopping instead of re-anchoring"
+                    f"{consequence}"
                 )
             logger.info(error)
 
@@ -582,10 +600,13 @@ class UmiReplay:
             if self._stop_requested:
                 self._stop_reason = self._stop_reason or "stop requested"
                 return
-            # The chunk is decoded from what the arms report at its own first step.
+            # Both modes check the live TCPs before the first command of every chunk.
             state = self._read_state(environment)
             self._check_reanchor(state, previous, source_index)
-            targets = self._chunk_targets(state, chunk)
+            if self._anchor_mode == "planned":
+                targets = self._planned_chunks[chunk]
+            else:
+                targets = self._chunk_targets(state, chunk)
             self._check_targets(targets, home, previous, enforce_steps=True, context=f"chunk at action {source_index}")
             self._segment_starts.append(source_index)
             self._segment_anchors.append(state.copy())

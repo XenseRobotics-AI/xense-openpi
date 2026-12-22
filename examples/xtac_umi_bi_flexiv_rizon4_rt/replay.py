@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Replay one handheld XTac-UMI episode on a BiFlexiv Rizon4 RT without a policy server.
 
-The default rebase mode plans the whole trajectory from the reset pose. The
-chunk_relative mode applies each chunk of recorded motion to the measured
-TCPs on forward-04. See runs/replay-chunk-relative.yaml for a preset.
+The default rebase mode plans the whole trajectory from the reset pose.
+On forward-04, chunk_relative supports measured and planned TCP anchors.
+See runs/replay-chunk-relative.yaml for a preset.
 
 Dry runs connect and reset the arms. They preview the full motion using planned
 chunk endpoints, so they cannot predict actual tracking error or drift.
@@ -72,19 +72,21 @@ class Args:
     episode: int = 0
 
     # rebase: compose the motion onto the arms' start TCPs (any bench).
-    # chunk_relative: apply each chunk of recorded motion to the pose the arms are
-    # measured at and re-anchor there; forward-04 arm pair and a raw dataset only.
+    # chunk_relative: apply recorded motion in chunks on forward-04 (raw dataset only).
     replay_mode: Literal["rebase", "chunk_relative"] = "rebase"
-    # Steps per chunk before chunk_relative re-anchors on the measured TCPs.
+    # Recorded actions per chunk, before speed scaling.
     action_horizon: int = 50
-    # A chunk-relative re-anchor whose measured TCP is further than this from the pose
-    # the plan expected stops the replay instead of snapping onto it.
+    # For chunk_relative, start each chunk at the measured TCPs (measured)
+    # or follow the preview continuously from the reset pose (planned).
+    anchor_mode: Literal["measured", "planned"] = "measured"
+    # Stop if a measured TCP differs from the last target by more than these
+    # limits at a chunk boundary. Applies to both anchor modes.
     max_reanchor_m: float = 0.01
     max_reanchor_deg: float = 5.0
 
     # Pico-world -> arm-World yaw in degrees. None = estimate it from the two hands'
     # start fingertip headings; giving it also skips the start-pose consistency checks.
-    # chunk_relative anchors on the measured TCPs, so it takes no yaw and refuses one.
+    # chunk_relative uses TCP-relative motion and refuses an explicit yaw.
     yaw_deg: float | None = None
     # Playback speed relative to the recording, in (0, 1].
     speed_scale: float = 1.0
@@ -116,6 +118,12 @@ def check_args(args: Args) -> None:
     """Refuse flags that cannot run, before anything is loaded or connected."""
     if args.replay_mode not in REPLAY_MODES:
         raise SystemExit(f"--args.replay-mode must be one of {', '.join(REPLAY_MODES)}, got {args.replay_mode!r}")
+    if args.anchor_mode not in _umi_replay.ANCHOR_MODES:
+        raise SystemExit(
+            f"--args.anchor-mode must be one of {', '.join(_umi_replay.ANCHOR_MODES)}, got {args.anchor_mode!r}"
+        )
+    if args.replay_mode == "rebase" and args.anchor_mode == "planned":
+        raise SystemExit("--args.anchor-mode planned needs --args.replay-mode chunk_relative")
     if args.action_horizon < 1:
         raise SystemExit(f"--args.action-horizon must be >= 1, got {args.action_horizon}")
 
@@ -181,6 +189,7 @@ def main(args: Args) -> None:
         episode,
         replay_mode=args.replay_mode,
         action_horizon=args.action_horizon,
+        anchor_mode=args.anchor_mode,
         max_reanchor_m=args.max_reanchor_m,
         max_reanchor_deg=args.max_reanchor_deg,
         yaw_deg=args.yaw_deg,
@@ -197,8 +206,8 @@ def main(args: Args) -> None:
     summary = f"Replay mode: {args.replay_mode}, speed x{args.speed_scale:g}"
     if args.replay_mode == "chunk_relative":
         summary += (
-            f", {args.action_horizon}-step chunks re-anchored on the measured TCPs "
-            f"(limits {args.max_reanchor_m * 1000:g} mm / {args.max_reanchor_deg:g} deg)"
+            f", {args.action_horizon}-step chunks, anchor mode {args.anchor_mode} "
+            f"(chunk start limits {args.max_reanchor_m * 1000:g} mm / {args.max_reanchor_deg:g} deg)"
         )
     logger.info(summary)
 

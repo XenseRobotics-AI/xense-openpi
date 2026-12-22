@@ -112,6 +112,8 @@ def test_rebase_loads_and_prechecks_before_connecting_on_any_arm_pair(harness, t
         (lambda h: setattr(h.robot_config, "left_robot_sn", "Rizon4R-062090"), _CHUNK, SystemExit, "forward-04"),
         (lambda h: setattr(h.robot_config, "right_robot_sn", None), _CHUNK, SystemExit, "forward-04"),
         (lambda h: None, {**_CHUNK, "yaw_deg": 10.0}, ValueError, "no yaw"),
+        (lambda h: None, {"anchor_mode": "preview"}, SystemExit, "anchor-mode"),
+        (lambda h: None, {"anchor_mode": "planned"}, SystemExit, "planned needs"),
     ],
 )
 def test_a_refused_episode_or_flag_never_connects_the_robot(harness, prepare, overrides, error, message):
@@ -176,4 +178,24 @@ def test_a_failing_disconnect_does_not_skip_the_save(harness, tmp_path, monkeypa
 def test_the_chunk_relative_preset_matches_the_reviewed_settings():
     args = _run_config.load_defaults(replay.Args, replay.RUNS_DIR, ["--args.run", "replay-chunk-relative"])
     assert (args.run, args.robot_recipe, args.replay_mode) == ("replay-chunk-relative", "forward-04", "chunk_relative")
-    assert (args.dry_run, args.speed_scale, args.action_horizon) == (True, 0.25, 50)
+    assert (args.dry_run, args.speed_scale, args.action_horizon, args.anchor_mode) == (True, 0.25, 50, "measured")
+
+
+def test_a_flag_wins_over_the_preset():
+    argv = ["--args.run", "replay-chunk-relative", "--args.anchor-mode", "planned"]
+    args = _run_config.cli(replay.main, replay.Args, replay.RUNS_DIR, argv)
+    assert (args.replay_mode, args.anchor_mode, args.action_horizon) == ("chunk_relative", "planned", 50)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "mode", "anchor"),
+    [
+        ({}, "rebase", ""),
+        ({**_CHUNK, "dry_run": False}, "chunk_relative", "measured"),
+        ({**_CHUNK, "dry_run": False, "anchor_mode": "planned"}, "chunk_relative", "planned"),
+    ],
+)
+def test_the_anchor_mode_reaches_the_saved_trajectory(harness, tmp_path, overrides, mode, anchor):
+    replay.main(_args(trajectory_dir=tmp_path, **overrides))
+    saved = _saved(tmp_path)
+    assert (saved["replay_mode"], saved["anchor_mode"].item()) == (mode, anchor)

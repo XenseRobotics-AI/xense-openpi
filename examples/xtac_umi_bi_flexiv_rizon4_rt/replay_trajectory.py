@@ -1,7 +1,7 @@
 """Convert mirrored-v1 hand motions to absolute forward-04 Flexiv targets.
 
-Each chunk shares one recorded reference pose per hand. The measured TCPs
-anchor the whole chunk during playback. Both tools must share a TCP origin.
+Each chunk shares one recorded reference pose per hand. A measured or planned
+TCP anchors each hand's motion. Both tools must share a TCP origin.
 The gripper openings at indices 9 and 19 of the 20D vectors stay absolute.
 """
 
@@ -60,17 +60,16 @@ def encode_chunk(state: np.ndarray, actions: np.ndarray) -> np.ndarray:
 def decode_chunk(robot_state: np.ndarray, relative_actions: np.ndarray) -> np.ndarray:
     """Absolute Flexiv targets for one segment, "H @ C @ dT @ inv(C)" per hand.
 
-    robot_state is the measured 20D robot state in Flexiv TCP axes, read at the start
-    of the segment, and relative_actions the [L, 20] motion encode_chunk produced. Each
-    hand is decoded against its own measured TCP, so one hand measurement never moves
-    the other. No interpolation happens here: the result has one target per source
-    frame, ready for resample. Gripper openings (dims 9 and 19) pass through unchanged.
+    robot_state supplies a measured or planned TCP pose per hand in the 20D Flexiv
+    layout. Decode the [L, 20] motion from encode_chunk independently for each hand.
+    The result has one target per source frame, ready for resample. Gripper openings
+    (dims 9 and 19) pass through unchanged.
     """
-    measured = _as_vector(robot_state, "robot_state")
+    anchor = _as_vector(robot_state, "robot_state")
     relative = _as_chunk(relative_actions, "relative_actions")
     targets = relative.copy()  # gripper dims pass through
     for _, tcp in _SIDES:
-        home = gripper_frame.pose9_to_matrix(measured[tcp])
+        home = gripper_frame.pose9_to_matrix(anchor[tcp])
         delta = gripper_frame.pose9_to_matrix(relative[:, tcp])
         targets[:, tcp] = gripper_frame.matrix_to_pose9(home @ _BASIS @ delta @ _BASIS.T)
     return targets
@@ -82,9 +81,8 @@ def resample(poses: np.ndarray, speed_scale: float) -> np.ndarray:
     Step k aims at source time (k+1) * speed_scale: positions and grippers interpolate
     linearly, orientations by slerp. The last source frame is always the last target.
 
-    The first pose is where the segment starts (the measured TCP for a decoded
-    segment), so call this per segment: interpolating across a re-anchored boundary
-    would smooth away the correction the next segment makes.
+    The first pose is the segment's interpolation origin. Resample each segment
+    separately so its anchor is never sent as an extra target.
     """
     poses = np.asarray(poses, dtype=np.float64)
     if poses.ndim != 2 or poses.shape[1] != HAND_DIM or len(poses) < 2:
