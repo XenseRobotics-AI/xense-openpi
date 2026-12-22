@@ -72,6 +72,15 @@ def test_default_observation_only_contains_wrist_frames(real_env):
     constructor.assert_called_once_with(config, setup_robot=False, use_head_camera=False)
 
 
+def test_rt_moving_follows_the_robot_during_reset(real_env):
+    _, _, wrapped = real_env
+    wrapped.robot = mock.Mock(rt_moving=True)
+    environment = env.XtacUmiBiFlexivRizon4RTEnvironment(mock.Mock(), setup_robot=False)
+    assert environment.rt_moving
+    wrapped.robot.rt_moving = False
+    assert not environment.rt_moving
+
+
 def test_default_state_is_one_frame(real_env):
     environment = env.XtacUmiBiFlexivRizon4RTEnvironment(mock.Mock(), setup_robot=False)
 

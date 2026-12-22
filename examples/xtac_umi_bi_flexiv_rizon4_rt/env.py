@@ -85,6 +85,11 @@ class XtacUmiBiFlexivRizon4RTEnvironment(_environment.Environment):
     def is_episode_complete(self) -> bool:
         return False
 
+    @property
+    def rt_moving(self) -> bool:
+        """True while a reset trajectory prevents either arm from accepting TCP targets."""
+        return self._env.robot.rt_moving
+
     @override
     def get_observation(self) -> dict:
         raw_obs = self._env.get_observation()

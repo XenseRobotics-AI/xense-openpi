@@ -16,10 +16,6 @@ from examples.xtac_umi_bi_flexiv_rizon4_rt import gripper_frame
 
 _WRIST_CAMERAS = ("left_wrist", "right_wrist")
 
-# Columns are the mirrored-v1 gripper axes in the forward-04 Flexiv TCP frame.
-# Both hands use the same rotation. The recording already includes the left-hand flip.
-_UMI_AXES_IN_FLEXIV = np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=np.float32)
-
 
 def _change_basis(frames: np.ndarray, basis: np.ndarray, *, name: str) -> np.ndarray:
     """Change both TCP orientations while keeping world positions and gripper openings."""
@@ -72,7 +68,7 @@ class XtacUmiPolicyAdapter(_base_policy.BasePolicy):
 
         state = np.asarray(obs["state"])
         if self._convert_tcp_axes:
-            state = _change_basis(state, _UMI_AXES_IN_FLEXIV, name="state")
+            state = _change_basis(state, gripper_frame.UMI_AXES_IN_FLEXIV, name="state")
 
         server_obs: dict[str, Any] = {
             "state": state,
@@ -87,7 +83,7 @@ class XtacUmiPolicyAdapter(_base_policy.BasePolicy):
         if previous is not None:
             previous = np.asarray(previous)
             if self._convert_tcp_axes:
-                previous = _change_basis(previous, _UMI_AXES_IN_FLEXIV, name="prev_chunk_left_over")
+                previous = _change_basis(previous, gripper_frame.UMI_AXES_IN_FLEXIV, name="prev_chunk_left_over")
             server_kwargs["prev_chunk_left_over"] = previous
 
         result = self._inner.infer(server_obs, **server_kwargs)
@@ -96,7 +92,7 @@ class XtacUmiPolicyAdapter(_base_policy.BasePolicy):
 
         actions = np.asarray(result["actions"])
         if self._convert_tcp_axes:
-            actions = _change_basis(actions, _UMI_AXES_IN_FLEXIV.T, name="actions")
+            actions = _change_basis(actions, gripper_frame.UMI_AXES_IN_FLEXIV.T, name="actions")
 
         # Only action chunks and scalar/dict timing metadata should reach the action
         # broker. In particular drop model-space `actions_original` and the

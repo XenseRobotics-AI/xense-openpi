@@ -248,8 +248,49 @@ python -m examples.xtac_umi_bi_flexiv_rizon4_rt.main \\
     --args.run fwd04-rebased-head --args.host 192.168.142.220
 ```
 
-## Open-loop replay
+## Replay a recorded episode
 
-`replay.py` replays one handheld episode on the same bench with no policy server
-(see [runs/replay.yaml](runs/replay.yaml)); it is independent of the frame modes and
-the server metadata above.
+Use `replay.py` with an original handheld LeRobot episode. Both modes run without
+a model or policy server. **Dry runs still connect and move the arms to the start
+pose.** They send no replay targets. Check the reported motion and the physical
+setup before adding `--args.no-dry-run`.
+
+```bash
+# Preview chunk-relative motion on forward-04
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay \
+    --args.run replay-chunk-relative \
+    --args.repo-id Xense/xtac-umi-g1-pick-place-new-261211 --args.episode 0
+
+# Preview the same recording with the original rebase mapping
+python -m examples.xtac_umi_bi_flexiv_rizon4_rt.replay \
+    --args.run replay \
+    --args.repo-id Xense/xtac-umi-g1-pick-place-new-261211 --args.episode 0
+```
+
+[Rebase](runs/replay.yaml) is the default. It aligns the full recording with
+the arms' start TCPs using one world yaw, estimated from the two fingertip
+headings or set with `--args.yaw-deg`.
+
+[Chunk relative](runs/replay-chunk-relative.yaml) requires **mirrored-v1** hand
+axes, coincident TCP origins and the ordered forward-04 arm pair described above.
+Verify the recording and mounting. The CLI checks the arm serial numbers and
+rejects datasets marked with `meta/rebase.json`. The absence of that file cannot
+confirm the axis convention. Omit `--args.yaw-deg` in this mode.
+
+For each hand, all actions in a chunk use the same recorded reference
+`inv(state[s]) @ action[s+k]`. The measured TCP at the start of that chunk sets
+the new origin and orientation. Replay uses the same axis conversion as
+`policy_adapter.py`. Gripper openings remain absolute.
+
+- `--args.action-horizon 50` counts recorded actions. At quarter speed, a full
+  chunk produces 200 control steps at the recording rate. The final chunk uses
+  only the remaining actions.
+- A dry run uses the previous planned endpoint as the next anchor. During
+  execution, tracking errors can accumulate across chunks. Replay stops if either
+  measured TCP differs from the previous target by more than 10 mm or 5°
+  (`--args.max-reanchor-m` and `--args.max-reanchor-deg`). Displacement limits
+  always refer to the initial reset pose.
+- Ctrl+C or SIGTERM requests a stop. Reset and disconnect can move the arms.
+  The default `replay_logs/` archive records the preview (`plan`), dispatched
+  targets (`sent`), observations before each command (`states`) and measured
+  chunk anchors (`segment_anchors`).

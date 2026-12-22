@@ -11,6 +11,13 @@ between Flexiv and the recording gripper's axes.
 
 import numpy as np
 
+# Columns are the mirrored-v1 gripper axes in the forward-04 Flexiv TCP frame, so
+# UMI +X, +Y, +Z are Flexiv TCP +Z, +X, +Y. Both hands use the same rotation; the
+# recording export already includes the left-hand flip. Shared by the deployment
+# adapter (``policy_adapter.py``) and the relative-trajectory codec
+# (``replay_trajectory.py``) so both ends convert with one mapping.
+UMI_AXES_IN_FLEXIV = np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=np.float64)
+
 
 def pose9_to_matrix(pose: np.ndarray) -> np.ndarray:
     """``[x, y, z, r1..r6]`` -> 4x4 homogeneous matrix (batched).
