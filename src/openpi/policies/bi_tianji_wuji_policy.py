@@ -4,7 +4,9 @@ State/action layout (58D):
     left_tcp.{x, y, z, r1-r6} (dims 0-8) + right_tcp.{x, y, z, r1-r6} (dims 9-17)
     + left fingers (dims 18-37) + right fingers (dims 38-57)
 
-Finger order per hand is index, middle, pinky, ring, thumb, four joints each.
+Finger order follows the dataset feature names, with four joints per finger.
+Block-sort uses index, middle, pinky, ring, thumb; stamp-card uses thumb, index,
+middle, ring, pinky. The deployment client must supply the matching order.
 The recorded `observation.state` is 86D: the 58D prefix above followed by 28 arm
 joint positions/velocities, which are dropped by `transforms.TruncateState`
 before these transforms run (see `LeRobotBiTianjiWujiDataConfig`).

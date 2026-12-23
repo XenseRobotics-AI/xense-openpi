@@ -39,9 +39,10 @@ def load_finger_limits() -> dict[str, tuple[float, float]]:
 
 
 class ChunkLimits:
-    def __init__(self):
+    def __init__(self, action_keys: tuple[str, ...] = ACTION_KEYS):
+        self.action_keys = action_keys
         limits = load_finger_limits()
-        self.finger_bounds = np.asarray([limits[key.removesuffix(".pos")][:2] for key in ACTION_KEYS[18:]])
+        self.finger_bounds = np.asarray([limits[key.removesuffix(".pos")][:2] for key in action_keys[18:]])
 
     def validate(self, actions):
         actions = validate_actions(actions)
@@ -50,7 +51,7 @@ class ChunkLimits:
         if invalid.any():
             step, joint = np.argwhere(invalid)[0]
             raise ValueError(
-                f"Chunk rejected: step={step}, {ACTION_KEYS[18 + joint]}={actions[step, 18 + joint]:.6g} rad, "
+                f"Chunk rejected: step={step}, {self.action_keys[18 + joint]}={actions[step, 18 + joint]:.6g} rad, "
                 f"allowed=[{lower[joint]:.6g}, {upper[joint]:.6g}] rad"
             )
         return actions

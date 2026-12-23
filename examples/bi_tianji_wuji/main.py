@@ -1,7 +1,7 @@
 """Run a Tianji/Wuji checkpoint on the robot host, without RTC.
 
-Ported from TacXense's real-robot-verified ``examples/bi_tianji_wuji`` client; only
-the expected training config differs. See README.md for setup.
+Ported from TacXense's real-robot-verified ``examples/bi_tianji_wuji`` client.
+Run files select the policy config, task and dataset field order. See README.md.
 """
 
 # Hardware imports stay lazy so --help works offline.
@@ -11,15 +11,20 @@ import logging
 import math
 from pathlib import Path
 import time
+from typing import Literal
 
 import numpy as np
 
 from examples import run_config
-from examples.bi_tianji_wuji.schema import ACTION_KEYS
+from examples.bi_tianji_wuji.schema import get_action_keys
 
 logger = logging.getLogger(__name__)
 RUNS_DIR = Path(__file__).parent / "runs"
 TRAIN_CONFIG = "pi05_base_bi_tianji_wuji_block_sort_0925_h100"
+TRAIN_CONFIG_LAYOUTS = {
+    TRAIN_CONFIG: "block-sort",
+    "pi05_base_bi_tianji_wuji_stamp_card_1120_h200": "stamp-card",
+}
 
 
 @dataclass
@@ -29,6 +34,7 @@ class Args:
     host: str = "localhost"
     port: int = 8000
     expected_config: str = TRAIN_CONFIG
+    action_layout: Literal["block-sort", "stamp-card"] = "block-sort"
     task: str = "Sort and place the blocks on the tabletop."
     dry_run: bool = False
     runtime_hz: float = 30.0
@@ -44,6 +50,13 @@ class Args:
     def validate(self) -> None:
         if not self.robot_recipe:
             raise ValueError("Pass --args.robot-recipe or a run YAML containing robot_recipe")
+        get_action_keys(self.action_layout)
+        expected_layout = TRAIN_CONFIG_LAYOUTS.get(self.expected_config)
+        if expected_layout is not None and self.action_layout != expected_layout:
+            raise ValueError(
+                f"Config {self.expected_config!r} requires action_layout={expected_layout!r}, "
+                f"got {self.action_layout!r}; select the matching --args.run"
+            )
         for name in ("runtime_hz", "reset_timeout_s", "inference_timeout_s"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -103,7 +116,7 @@ def main(args: Args) -> None:
     )
     logger.info(run_config.describe(args, Args, RUNS_DIR))
     logger.info("Settings: %s", args)
-    logger.info("State/action field order: %s", ACTION_KEYS)
+    logger.info("State/action field order: %s", get_action_keys(args.action_layout))
 
     # Lazy imports keep --help and schema tests usable without hardware SDKs.
     from lerobot.robots.tianji_arm_wuji import TianjiArmWuji
@@ -129,6 +142,7 @@ def main(args: Args) -> None:
             dry_run=args.dry_run,
             render_size=args.render_size,
             reset_timeout_s=args.reset_timeout_s,
+            action_layout=args.action_layout,
         )
         if args.dry_run:
             logger.info(

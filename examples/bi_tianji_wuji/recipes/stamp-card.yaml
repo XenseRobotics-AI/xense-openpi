@@ -1,0 +1,78 @@
+# Matches lerobot-xensehand/recipes/record/tianji_wuji/grasp_demo.yaml
+# for TW-Record-Test-1120/stamp-card; uses deployment motion/lifecycle settings.
+robot:
+  type: tianji_arm_wuji
+  robot_ip: 192.168.50.190
+  connect_wuji: true
+  wuji_hand_type: both
+  wuji_left_ip: "192.168.50.110:50001"
+  wuji_right_ip: "192.168.50.111:50001"
+  wuji_control_mode: mit
+  wuji_kp: 3.0
+  wuji_kd: 0.1
+  wuji_current_limit: 1.5
+  wuji_command_hz: 500
+  wuji_return_to_zero_on_disconnect: false
+  go_home_on_connect: false
+  control_hz: 30
+  command_timeout_s: 0.5
+  native_planner_hz: 300
+  native_io_hz: 1000
+  max_tcp_linear_velocity_m_s: 0.5
+  max_tcp_angular_velocity_rad_s: 1.0
+  # Pin the recording driver's frames and Home pose (lerobot-xensehand b80dbea)
+  # so a later change to driver defaults cannot silently change deployment.
+  left_sdk_base_to_world:
+    [1.0, 0.0, 0.0, 0.0,
+     0.0, 0.0, 1.0, 0.0,
+     0.0, -1.0, 0.0, 0.0,
+     0.0, 0.0, 0.0, 1.0]
+  right_sdk_base_to_world:
+    [1.0, 0.0, 0.0, 0.0,
+     0.0, 0.0, -1.0, 0.0,
+     0.0, 1.0, 0.0, 0.0,
+     0.0, 0.0, 0.0, 1.0]
+  left_home_joint_position_rad:
+    [1.5707963267948966, -1.0471975511965976, -1.5707963267948966,
+     -1.5707963267948966, 1.0471975511965976, 0.0, 0.0]
+  right_home_joint_position_rad:
+    [-1.5707963267948966, -1.0471975511965976, 1.5707963267948966,
+     -1.5707963267948966, -1.0471975511965976, 0.0, 0.0]
+  left_tool_kine: &tool_kine [0.0, 0.0, -80.0, 0.0, 0.0, 0.0]
+  right_tool_kine: *tool_kine
+  left_tool_dyn: &tool_dyn
+    [1.0508684980857583, 15.455999474038974, -17.47255150800114, 156.2427762185974,
+     0.05683711399900849, 0.0, 0.0, 0.05875079306738924, 0.0, 0.0014650212761514636]
+  right_tool_dyn: *tool_dyn
+  cameras:
+    head:
+      type: intelrealsense
+      serial_number_or_name: "834412071827"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 1
+      use_depth: false
+      enable_auto_exposure: true
+    left_wrist:
+      type: intelrealsense
+      serial_number_or_name: "262622275268"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 3
+      use_depth: false
+      enable_auto_exposure: false
+      exposure: 20000
+      gain: 128
+    right_wrist:
+      type: intelrealsense
+      serial_number_or_name: "262622270932"
+      fps: 30
+      width: 640
+      height: 480
+      warmup_s: 3
+      use_depth: false
+      enable_auto_exposure: false
+      exposure: 20000
+      gain: 128

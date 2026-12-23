@@ -1,12 +1,14 @@
 # 天机双臂 + Wuji 双手部署（无 RTC）
 
 入口为 `python -m examples.bi_tianji_wuji.main`，从 xense-openpi 仓库根目录运行。
-使用训练配置 `pi05_base_bi_tianji_wuji_block_sort_0925_h100`
-（`configs/_examples/pi05_base_bi_tianji_wuji_block_sort_0925_h100.yaml`）。
+默认使用积木训练配置 `pi05_base_bi_tianji_wuji_block_sort_0925_h100`
+（`configs/_examples/pi05_base_bi_tianji_wuji_block_sort_0925_h100.yaml`）；
+盖章任务使用 `--args.run stamp-card`，同时选择对应模型、任务指令和字段顺序。
 
 客户端移植自 TacXense 已上真机验证的 `examples/bi_tianji_wuji`
 （配置 `qwen3_5_2b_bi_tianji_wuji_block_sort_0920_a15_backbone_lr_split_h200`），
-上位机侧的状态／动作顺序、图像预处理、执行时序与生命周期均保持一致，只替换了期望的训练配置名。
+积木任务保留原有状态／动作顺序；盖章任务按其采集数据切换手指顺序。
+图像预处理、执行时序与生命周期沿用原客户端。
 
 ## 上位机环境
 
@@ -70,17 +72,66 @@ dry-run 仍连接并使能驱动：Wuji 底层会发送当前位置保持命令�
 正常完成、Ctrl+C 和异常退出均不自动回 Home，而是取消机械臂流式目标、断开设备。
 物理急停仍使用设备急停。
 
+## 盖章任务
+
+在 `runs/stamp-card.yaml` 中用 `host` 和 `port` 指定推理服务器，
+将 `expected_config` 设为服务端加载的模型配置名。任务指令为
+`Take out the card paper and stamp it.`。指令和字段顺序已对照本机
+`TW-Record-Test-1120/stamp-card_20261120_*` 的任务及特征元信息。
+服务端需加载该训练配置和对应 checkpoint；本客户端配置不会切换远程模型。
+
+`recipes/stamp-card.yaml` 来自 `lerobot-xensehand/recipes/record/tianji_wuji/grasp_demo.yaml`
+的盖章工位：机器人 `192.168.50.190`、双手 `192.168.50.110:50001` /
+`192.168.50.111:50001`、TCP Z 偏移 -80 mm，并保留采集时的三路相机序列号及双腕
+手动曝光（20000 μs、gain 128）。执行频率按数据集设为 30 Hz；运动限速沿用部署值
+0.5 m/s、1.0 rad/s，连接与断开时不自动回 Home。
+
+```bash
+# 检查实际生效的参数，不连接机器人
+python -m examples.bi_tianji_wuji.main --args.run stamp-card --help
+
+# 读取真实图像/状态并推理，不下发 policy 动作或复位（仍使能驱动保持位置）
+python -m examples.bi_tianji_wuji.main --args.run stamp-card \
+  --args.dry-run --args.no-reset-on-start --args.max-episode-steps 100
+
+# 正常执行盖章，开始前复位
+python -m examples.bi_tianji_wuji.main --args.run stamp-card
+```
+
+`action_layout: stamp-card` 同时控制发送给模型的 state 顺序、返回动作到具名关节的映射
+和关节限位检查。已知模型名与字段布局不匹配时，程序在导入硬件驱动前拒绝启动；
+不能只覆盖 `expected_config` 而沿用积木字段顺序。
+盖章 recipe 显式固定采集驱动的双臂坐标变换和 Home 关节角，避免驱动默认值更新后漂移。
+盖章日志单独写入 `logs/bi_tianji_wuji_stamp_card.log`。
+
+字段顺序采用零起始索引：左 TCP 为 0–8，右 TCP 为 9–17，左手为 18–37，右手为 38–57。
+TCP xyz 单位为米；r1–r3、r4–r6 分别为旋转矩阵的第一、第二列；手指角度单位为弧度。
+每只手的 SDK 节点顺序为 1–4（thumb）、6–9（index）、11–14（middle）、
+16–19（ring）、21–24（pinky）。客户端使用具名字段，反馈帧按节点 ID 重排。
+
+离线核对的边界：
+
+- `driver_mapping_test.py` 使用真实驱动转换代码和模拟传输，禁止连接设备；覆盖全部
+  58 维输入以及双臂原生目标、双手 SDK 命令的映射。
+- server metadata 的模型名和路径不能证明服务器实际训练数据的字段顺序、归一化文件
+  或 delta 配置正确，仍需核对服务器训练配置及 checkpoint assets。
+- 当前驱动的工作空间、双臂距离检查默认关闭。字段一致及关节角限位通过不代表防碰撞通过；
+  开启空间约束前需核实其坐标系和工位边界，不能直接用数据包围盒替代安全工作空间。
+- 当前驱动的复位完成表示插值轨迹结束，位置/速度误差检查仅作为诊断，并不阻止后续推理。
+  `dry-run` 仍使能位置保持，不能作为不触发设备控制的离线测试。
+
 ## 数据与时序
 
 - 状态和动作严格使用 58 维：左 TCP 9 + 右 TCP 9 + 左手 20 + 右手 20，
-  与 `Xense/TW-block-sort-0918` 的 `action` 字段名逐一对应。
+  按 `action_layout` 与对应数据集的 `action` 字段名逐一对应。
   采集时 86 维 state 末尾的 28 维机械臂关节位置／速度不传给模型
   （训练侧由 `TruncateState(58)` 丢弃）。
 - 与 `bi_flexiv_rizon4_rt` 一致，每步直接调用 `TianjiArmWuji.get_observation()` 读取实测 state：
   TCP 为天机关节反馈经 FK 得到的位姿，手指 40 维为 Wuji 反馈线程缓存的最新关节状态帧，
   而不是上一次发送的命令。需要 lerobot-xensehand ≥ `fa4445c`（fix(wuji): separate measured feedback
   from command state），更早的版本手指返回的是 500 Hz 插值命令。
-- 每只手顺序为 index、middle、pinky、ring、thumb，每指四关节，
+- 积木每只手顺序为 index、middle、pinky、ring、thumb；盖章顺序为
+  thumb、index、middle、ring、pinky。每指四关节，
   使用驱动具名字段；底层 SDK 的设备关节顺序由 Wuji 驱动处理。
 - 图像为三路（head、left_wrist、right_wrist）uint8 RGB，等比例补边至 224×224，发送 CHW。
 - 服务端完成归一化、离散状态 token 化、delta 到 absolute 的恢复及 padding 裁剪

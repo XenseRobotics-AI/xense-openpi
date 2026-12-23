@@ -199,7 +199,7 @@ def test_bad_chunk_never_partially_executes(failure):
     robot.send_action.assert_not_called()
 
 
-@pytest.mark.parametrize("name", ["block-sort", "dry-run"])
+@pytest.mark.parametrize("name", ["block-sort", "dry-run", "stamp-card"])
 def test_run_yaml_and_cli_override(name):
     args = run_config.cli(
         lambda args: args,
@@ -213,18 +213,103 @@ def test_run_yaml_and_cli_override(name):
     assert args.dry_run == (name == "dry-run")
 
 
+def test_stamp_card_limits_follow_recorded_joint_names():
+    env = TianjiWujiEnvironment(fake_robot(), dry_run=False, action_layout="stamp-card")
+    chunk = valid_chunk(1)
+    chunk[:, 18:] = 0
+    # -1 rad is legal for thumb abduction, but not index-finger abduction.
+    # The block-sort layout would check index abduction at column 19 instead.
+    chunk[0, 19] = -1.0
+    np.testing.assert_array_equal(env.validate_chunk(chunk), chunk)
+    chunk[0, 23] = -1.0
+    with pytest.raises(ValueError, match=r"l_index_finger_mcp_abd\.pos=-1"):
+        env.validate_chunk(chunk)
+
+
+def test_stamp_card_run_uses_recorded_order_for_inference_and_commands(monkeypatch, tmp_path):
+    args = run_config.cli(
+        lambda args: args,
+        Args,
+        RUNS_DIR,
+        ["--args.run", "stamp-card", "--args.action-horizon", "1", "--args.max-episode-steps", "1"],
+    )
+    args = dataclasses.replace(args, log_file=str(tmp_path / "stamp-card.log"))
+    assert args.task == "Take out the card paper and stamp it."
+    assert args.robot_recipe == "stamp-card"
+    robot = fake_robot()
+    raw = robot.get_observation()
+    chunk = valid_chunk(1)
+    chunk[:, 18:] = np.arange(40) / 100
+    policy = Mock(
+        get_server_metadata=Mock(return_value={"config": args.expected_config}),
+        infer=Mock(return_value={"actions": chunk}),
+    )
+    monkeypatch.setitem(sys.modules, "lerobot.robots.tianji_arm_wuji", SimpleNamespace(TianjiArmWuji=lambda _: robot))
+    monkeypatch.setattr(recipe, "load_robot_config", lambda _: SimpleNamespace(command_timeout_s=0.5))
+    monkeypatch.setitem(
+        sys.modules, "xense_client.websocket_client_policy", SimpleNamespace(WebsocketClientPolicy=lambda **_: policy)
+    )
+    monkeypatch.setattr(entry.time, "sleep", lambda _: None)
+    entry.main(args)
+    observation = policy.infer.call_args.args[0]
+    command = robot.send_action.call_args.args[0]
+    assert observation["prompt"] == args.task
+    # Pin dataset positions independently of the production layout constants.
+    for index, joint in {
+        18: "l_thumb_cmc_flex.pos",
+        19: "l_thumb_cmc_abd.pos",
+        20: "l_thumb_mcp.pos",
+        21: "l_thumb_ip.pos",
+        22: "l_index_finger_mcp_flex.pos",
+        26: "l_middle_finger_mcp_flex.pos",
+        30: "l_ring_finger_mcp_flex.pos",
+        34: "l_pinky_mcp_flex.pos",
+        38: "r_thumb_cmc_flex.pos",
+        39: "r_thumb_cmc_abd.pos",
+        40: "r_thumb_mcp.pos",
+        41: "r_thumb_ip.pos",
+        42: "r_index_finger_mcp_flex.pos",
+        46: "r_middle_finger_mcp_flex.pos",
+        50: "r_ring_finger_mcp_flex.pos",
+        54: "r_pinky_mcp_flex.pos",
+    }.items():
+        assert observation["state"][index] == raw[joint]
+        assert command[joint] == pytest.approx(chunk[0, index])
+    robot.disconnect.assert_called_once()
+    policy.disconnect.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("runtime_hz", 0), ("runtime_hz", float("nan")), ("action_horizon", 51), ("max_episode_steps", 0)],
+    [
+        ("runtime_hz", 0),
+        ("runtime_hz", float("nan")),
+        ("action_horizon", 51),
+        ("max_episode_steps", 0),
+        ("action_layout", "unknown"),
+    ],
 )
 def test_invalid_settings(field, value):
     with pytest.raises(ValueError, match=field):
         dataclasses.replace(Args(robot_recipe="block-sort"), **{field: value}).validate()
 
 
-def test_recipe_against_installed_hardware_schema():
+@pytest.mark.parametrize(
+    ("config", "layout"),
+    [
+        ("pi05_base_bi_tianji_wuji_stamp_card_1120_h200", "block-sort"),
+        (entry.TRAIN_CONFIG, "stamp-card"),
+    ],
+)
+def test_known_policy_rejects_wrong_joint_layout_before_hardware(config, layout):
+    with pytest.raises(ValueError, match="requires action_layout"):
+        Args(robot_recipe="stamp-card", expected_config=config, action_layout=layout).validate()
+
+
+@pytest.mark.parametrize("name", ["block-sort", "stamp-card"])
+def test_recipe_against_installed_hardware_schema(name):
     pytest.importorskip("lerobot.robots.tianji_arm_wuji")
-    config = recipe.load_robot_config("block-sort")
+    config = recipe.load_robot_config(name)
     # Driver ordering may differ; observation and command conversion use names.
     assert set(config.wuji.action_keys) == set(ACTION_KEYS[18:])
     assert not config.go_home_on_connect
