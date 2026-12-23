@@ -10,5 +10,4 @@ reset_on_start: true
 runtime_hz: 30
 action_horizon: 50
 num_episodes: 1
-max_episode_steps: 18000
 log_file: logs/bi_tianji_wuji_stamp_card.log
