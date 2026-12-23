@@ -41,6 +41,8 @@ class Args:
     action_horizon: int = 50
     num_episodes: int = 1
     max_episode_steps: int = 1000000
+    continuous: bool = False
+    """Keep the current episode running until interrupted, ignoring max_episode_steps."""
     reset_on_start: bool = True
     reset_timeout_s: float = 15.0
     inference_timeout_s: float = 10.0
@@ -76,7 +78,9 @@ def run_episode(environment, policy, args: Args) -> None:
     policy.reset()
     step = 0
     period = 1.0 / args.runtime_hz
-    while step < args.max_episode_steps:
+    if args.continuous:
+        logger.info("Continuous inference enabled. Press Ctrl+C to stop.")
+    while args.continuous or step < args.max_episode_steps:
         environment.hold()
         observation = environment.get_observation(args.task)
         started = time.monotonic()
@@ -85,7 +89,9 @@ def run_episode(environment, policy, args: Args) -> None:
         if len(actions) < args.action_horizon:
             raise ValueError(f"Server returned {len(actions)} steps, requested {args.action_horizon}")
         logger.info("Chunk: inference_ms=%.1f shape=%s", (time.monotonic() - started) * 1000, actions.shape)
-        count = min(args.action_horizon, args.max_episode_steps - step)
+        count = args.action_horizon
+        if not args.continuous:
+            count = min(count, args.max_episode_steps - step)
         for index in range(count):
             started = time.monotonic()
             if index:

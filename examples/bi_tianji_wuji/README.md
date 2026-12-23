@@ -96,6 +96,9 @@ python -m examples.bi_tianji_wuji.main --args.run stamp-card \
 
 # 正常执行盖章，开始前复位
 python -m examples.bi_tianji_wuji.main --args.run stamp-card
+
+# 持续盖章推理，启动时复位一次，按 Ctrl+C 结束
+python -m examples.bi_tianji_wuji.main --args.run stamp-card --args.continuous
 ```
 
 `action_layout: stamp-card` 同时控制发送给模型的 state 顺序、返回动作到具名关节的映射

@@ -157,6 +157,26 @@ def test_loop_exact_steps_fresh_observation_and_absolute_targets(monkeypatch):
     assert robot.send_action.call_args.args[0]["left_tcp.x"] == pytest.approx(0.42)
 
 
+def test_continuous_mode_runs_past_step_limit_until_interrupted(monkeypatch):
+    args = run_config.cli(
+        entry.main, Args, RUNS_DIR,
+        ["--args.run", "stamp-card", "--args.continuous", "--args.max-episode-steps", "1", "--args.action-horizon", "2"],
+    )
+    args.validate()
+    monkeypatch.setattr(entry.time, "sleep", lambda _: None)
+    env = Mock()
+    env.get_observation.return_value = {"state": np.zeros(58)}
+    actions = valid_chunk(2)
+    env.validate_chunk.return_value = actions
+    policy = Mock()
+    policy.infer.side_effect = [{"actions": actions}, {"actions": actions}, KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        run_episode(env, policy, args)
+    assert env.apply_action.call_count == 4
+    policy.reset.assert_called_once()
+    env.reset.assert_called_once()
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("step", [0, 49])
 def test_out_of_range_finger_rejects_whole_chunk(dry_run, step):
