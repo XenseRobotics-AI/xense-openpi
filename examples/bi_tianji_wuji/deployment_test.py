@@ -225,7 +225,8 @@ def test_invalid_settings(field, value):
 def test_recipe_against_installed_hardware_schema():
     pytest.importorskip("lerobot.robots.tianji_arm_wuji")
     config = recipe.load_robot_config("block-sort")
-    assert tuple(config.wuji.action_keys) == ACTION_KEYS[18:]
+    # Driver ordering may differ; observation and command conversion use names.
+    assert set(config.wuji.action_keys) == set(ACTION_KEYS[18:])
     assert not config.go_home_on_connect
     assert not config.wuji.return_to_zero_on_disconnect
     assert all(not camera.use_depth for camera in config.cameras.values())

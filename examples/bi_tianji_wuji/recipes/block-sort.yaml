@@ -5,8 +5,8 @@ robot:
   robot_ip: 192.168.50.190
   connect_wuji: true
   wuji_hand_type: both
-  wuji_left_ip: "192.168.50.110:7447"
-  wuji_right_ip: "192.168.50.111:7447"
+  wuji_left_ip: "192.168.50.110:50001"
+  wuji_right_ip: "192.168.50.111:50001"
   wuji_kp: 3.0
   wuji_kd: 0.1
   wuji_current_limit: 1.5
