@@ -1,5 +1,5 @@
 # Matches lerobot-xensehand/recipes/record/tianji_wuji/grasp_demo.yaml
-# for TW-Record-Test-1120/stamp-card; uses deployment motion/lifecycle settings.
+# for TW-Record-1208/stamp_card_20261208_172812. Keep deployment speed limits.
 robot:
   type: tianji_arm_wuji
   robot_ip: 192.168.50.190
@@ -14,13 +14,13 @@ robot:
   wuji_command_hz: 500
   wuji_return_to_zero_on_disconnect: false
   go_home_on_connect: false
-  control_hz: 30
+  control_hz: 60  # Nominal teleop rate. Policy actions follow dataset.fps (30 Hz).
   command_timeout_s: 0.5
   native_planner_hz: 300
   native_io_hz: 1000
   max_tcp_linear_velocity_m_s: 0.5
   max_tcp_angular_velocity_rad_s: 1.0
-  # Pin the recording driver's frames and Home pose (lerobot-xensehand b80dbea)
+  # Pin the recording driver's frames and Home pose (lerobot-xensehand fcc23bc)
   # so a later change to driver defaults cannot silently change deployment.
   left_sdk_base_to_world:
     [1.0, 0.0, 0.0, 0.0,

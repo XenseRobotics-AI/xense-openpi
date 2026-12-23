@@ -1,13 +1,14 @@
 robot_recipe: stamp-card
 host: 192.168.50.87
 port: 8000
-expected_config: pi05_base_bi_tianji_wuji_stamp_card_1216_h200
-# Matches the 2026-11-20 stamp-card dataset's state/action field order and task.
+expected_config: pi05_base_bi_tianji_wuji_stamp_card_1221_h200
+# prompt_from_task uses TW-Record-1208/stamp_card_20261208_172812/meta/tasks.parquet.
 action_layout: stamp-card
-task: "Take out the card paper and stamp it."
+task: "Take out the card paper, stamp it, and hand it over."
 dry_run: false
 reset_on_start: true
 runtime_hz: 30
 action_horizon: 50
 num_episodes: 1
+max_episode_steps: 18000
 log_file: logs/bi_tianji_wuji_stamp_card.log

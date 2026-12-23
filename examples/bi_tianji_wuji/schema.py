@@ -3,58 +3,26 @@
 import numpy as np
 
 CAMERAS = ("head", "left_wrist", "right_wrist")
-FINGER_NAMES = (
-    "index_finger_mcp_flex",
-    "index_finger_mcp_abd",
-    "index_finger_pip",
-    "index_finger_dip",
-    "middle_finger_mcp_flex",
-    "middle_finger_mcp_abd",
-    "middle_finger_pip",
-    "middle_finger_dip",
-    "pinky_mcp_flex",
-    "pinky_mcp_abd",
-    "pinky_pip",
-    "pinky_dip",
-    "ring_finger_mcp_flex",
-    "ring_finger_mcp_abd",
-    "ring_finger_pip",
-    "ring_finger_dip",
-    "thumb_cmc_flex",
-    "thumb_cmc_abd",
-    "thumb_mcp",
-    "thumb_ip",
-)
-ACTION_KEYS = tuple(
+_TCP_KEYS = tuple(
     f"{side}_tcp.{axis}" for side in ("left", "right") for axis in ("x", "y", "z", "r1", "r2", "r3", "r4", "r5", "r6")
-) + tuple(f"{side}_{joint}.pos" for side in ("l", "r") for joint in FINGER_NAMES)
+)
+_THUMB = ("thumb_cmc_flex", "thumb_cmc_abd", "thumb_mcp", "thumb_ip")
+_INDEX = ("index_finger_mcp_flex", "index_finger_mcp_abd", "index_finger_pip", "index_finger_dip")
+_MIDDLE = ("middle_finger_mcp_flex", "middle_finger_mcp_abd", "middle_finger_pip", "middle_finger_dip")
+_RING = ("ring_finger_mcp_flex", "ring_finger_mcp_abd", "ring_finger_pip", "ring_finger_dip")
+_PINKY = ("pinky_mcp_flex", "pinky_mcp_abd", "pinky_pip", "pinky_dip")
 
-# TW-Record-Test-1120/stamp-card records thumb first, unlike block-sort.
-STAMP_CARD_FINGER_NAMES = (
-    "thumb_cmc_flex",
-    "thumb_cmc_abd",
-    "thumb_mcp",
-    "thumb_ip",
-    "index_finger_mcp_flex",
-    "index_finger_mcp_abd",
-    "index_finger_pip",
-    "index_finger_dip",
-    "middle_finger_mcp_flex",
-    "middle_finger_mcp_abd",
-    "middle_finger_pip",
-    "middle_finger_dip",
-    "ring_finger_mcp_flex",
-    "ring_finger_mcp_abd",
-    "ring_finger_pip",
-    "ring_finger_dip",
-    "pinky_mcp_flex",
-    "pinky_mcp_abd",
-    "pinky_pip",
-    "pinky_dip",
-)
-STAMP_CARD_ACTION_KEYS = ACTION_KEYS[:18] + tuple(
-    f"{side}_{joint}.pos" for side in ("l", "r") for joint in STAMP_CARD_FINGER_NAMES
-)
+
+def _action_keys(joints: tuple[str, ...]) -> tuple[str, ...]:
+    return _TCP_KEYS + tuple(f"{side}_{joint}.pos" for side in ("l", "r") for joint in joints)
+
+
+# Keep the original block-sort order for existing deployments and trajectory files.
+FINGER_NAMES = _INDEX + _MIDDLE + _PINKY + _RING + _THUMB
+ACTION_KEYS = _action_keys(FINGER_NAMES)
+# TW-Record-1208: action.names and the first 58 observation.state.names agree.
+STAMP_CARD_FINGER_NAMES = _THUMB + _INDEX + _MIDDLE + _RING + _PINKY
+STAMP_CARD_ACTION_KEYS = _action_keys(STAMP_CARD_FINGER_NAMES)
 
 
 def get_action_keys(layout: str) -> tuple[str, ...]:

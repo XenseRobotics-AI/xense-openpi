@@ -1,16 +1,19 @@
 """Offline contract and lifecycle checks for the Tianji/Wuji client; these tests never connect hardware."""
 
 import dataclasses
+from importlib.util import find_spec
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 
 from examples import run_config
 from examples.bi_tianji_wuji import main as entry
 from examples.bi_tianji_wuji import recipe
+from examples.bi_tianji_wuji import safety
 from examples.bi_tianji_wuji.env import TianjiWujiEnvironment
 from examples.bi_tianji_wuji.main import RUNS_DIR
 from examples.bi_tianji_wuji.main import Args
@@ -20,6 +23,16 @@ from examples.bi_tianji_wuji.schema import CAMERAS
 from examples.bi_tianji_wuji.schema import action_to_dict
 from examples.bi_tianji_wuji.schema import state_from_observation
 from examples.bi_tianji_wuji.schema import validate_actions
+
+
+@pytest.fixture(autouse=True)
+def offline_finger_limits(monkeypatch):
+    """Use distinct test bounds on GPU hosts without the hardware package."""
+    if find_spec("wuji_retargeting") is None:
+        limits = {
+            key.removesuffix(".pos"): (-1.5 if "thumb" in key else -0.5, 1.5) for key in reversed(ACTION_KEYS[18:])
+        }
+        monkeypatch.setattr(safety, "load_finger_limits", lambda: limits)
 
 
 def valid_chunk(n=50):
@@ -159,8 +172,18 @@ def test_loop_exact_steps_fresh_observation_and_absolute_targets(monkeypatch):
 
 def test_continuous_mode_runs_past_step_limit_until_interrupted(monkeypatch):
     args = run_config.cli(
-        entry.main, Args, RUNS_DIR,
-        ["--args.run", "stamp-card", "--args.continuous", "--args.max-episode-steps", "1", "--args.action-horizon", "2"],
+        entry.main,
+        Args,
+        RUNS_DIR,
+        [
+            "--args.run",
+            "stamp-card",
+            "--args.continuous",
+            "--args.max-episode-steps",
+            "1",
+            "--args.action-horizon",
+            "2",
+        ],
     )
     args.validate()
     monkeypatch.setattr(entry.time, "sleep", lambda _: None)
@@ -246,20 +269,39 @@ def test_stamp_card_limits_follow_recorded_joint_names():
         env.validate_chunk(chunk)
 
 
+def test_stamp_card_recording_settings():
+    args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    args.validate()
+    assert args.expected_config == "pi05_base_bi_tianji_wuji_stamp_card_1221_h200"
+    assert args.action_layout == args.robot_recipe == "stamp-card"
+    assert args.task == "Take out the card paper, stamp it, and hand it over."
+    assert (args.runtime_hz, args.action_horizon) == (30, 50)
+    assert args.max_episode_steps == 18000
+    assert not args.continuous
+    bench = yaml.safe_load((recipe.RECIPES_DIR / "stamp-card.yaml").read_text())["robot"]
+    assert bench["control_hz"] == 60
+    assert bench["wuji_left_ip"] == "192.168.50.110:50001"
+    assert bench["wuji_right_ip"] == "192.168.50.111:50001"
+    assert bench["left_tool_kine"] == bench["right_tool_kine"] == [0, 0, -80, 0, 0, 0]
+    for name, serial in zip(CAMERAS, ("834412071827", "262622275268", "262622270932"), strict=True):
+        camera = bench["cameras"][name]
+        assert camera["serial_number_or_name"] == serial
+        assert (camera["width"], camera["height"], camera["fps"]) == (640, 480, 30)
+        assert not camera["use_depth"]
+        if name != "head":
+            assert not camera["enable_auto_exposure"]
+            assert (camera["exposure"], camera["gain"]) == (20000, 128)
+
+
 def test_stamp_card_run_uses_recorded_order_for_inference_and_commands(monkeypatch, tmp_path):
-    args = run_config.cli(
-        lambda args: args,
-        Args,
-        RUNS_DIR,
-        ["--args.run", "stamp-card", "--args.action-horizon", "1", "--args.max-episode-steps", "1"],
-    )
-    args = dataclasses.replace(args, log_file=str(tmp_path / "stamp-card.log"))
-    assert args.task == "Take out the card paper and stamp it."
-    assert args.robot_recipe == "stamp-card"
+    args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    args = dataclasses.replace(args, max_episode_steps=1, log_file=str(tmp_path / "stamp.log"))
     robot = fake_robot()
     raw = robot.get_observation()
-    chunk = valid_chunk(1)
+    chunk = valid_chunk()
     chunk[:, 18:] = np.arange(40) / 100
+    # Column 19 is thumb abduction. An index-finger limit here would reject this target.
+    chunk[0, 19] = -1.0
     policy = Mock(
         get_server_metadata=Mock(return_value={"config": args.expected_config}),
         infer=Mock(return_value={"actions": chunk}),
@@ -274,29 +316,23 @@ def test_stamp_card_run_uses_recorded_order_for_inference_and_commands(monkeypat
     observation = policy.infer.call_args.args[0]
     command = robot.send_action.call_args.args[0]
     assert observation["prompt"] == args.task
-    # Pin dataset positions independently of the production layout constants.
-    for index, joint in {
-        18: "l_thumb_cmc_flex.pos",
-        19: "l_thumb_cmc_abd.pos",
-        20: "l_thumb_mcp.pos",
-        21: "l_thumb_ip.pos",
-        22: "l_index_finger_mcp_flex.pos",
-        26: "l_middle_finger_mcp_flex.pos",
-        30: "l_ring_finger_mcp_flex.pos",
-        34: "l_pinky_mcp_flex.pos",
-        38: "r_thumb_cmc_flex.pos",
-        39: "r_thumb_cmc_abd.pos",
-        40: "r_thumb_mcp.pos",
-        41: "r_thumb_ip.pos",
-        42: "r_index_finger_mcp_flex.pos",
-        46: "r_middle_finger_mcp_flex.pos",
-        50: "r_ring_finger_mcp_flex.pos",
-        54: "r_pinky_mcp_flex.pos",
-    }.items():
-        assert observation["state"][index] == raw[joint]
-        assert command[joint] == pytest.approx(chunk[0, index])
+    # Independent TW-Record-1208 order, with a shuffled driver dict and extra state fields.
+    joints = ["thumb_cmc_flex", "thumb_cmc_abd", "thumb_mcp", "thumb_ip"]
+    for finger in ("index_finger", "middle_finger", "ring_finger", "pinky"):
+        joints.extend(f"{finger}_{axis}" for axis in ("mcp_flex", "mcp_abd", "pip", "dip"))
+    keys = (*ACTION_KEYS[:18], *(f"{side}_{joint}.pos" for side in ("l", "r") for joint in joints))
+    np.testing.assert_array_equal(observation["state"], [raw[key] for key in keys])
+    np.testing.assert_array_equal([command[key] for key in keys], chunk[0])
+    robot.send_action.assert_called_once()
     robot.disconnect.assert_called_once()
     policy.disconnect.assert_called_once()
+
+    # An invalid index abduction at the end must stop the entire chunk before dispatch.
+    robot.reset_mock()
+    chunk[-1, 23] = -1.0
+    with pytest.raises(ValueError, match=r"step=49, l_index_finger_mcp_abd\.pos=-1"):
+        entry.main(args)
+    robot.send_action.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -318,12 +354,14 @@ def test_invalid_settings(field, value):
     ("config", "layout"),
     [
         ("pi05_base_bi_tianji_wuji_stamp_card_1120_h200", "block-sort"),
+        ("pi05_base_bi_tianji_wuji_stamp_card_1216_h200", "block-sort"),
+        ("pi05_base_bi_tianji_wuji_stamp_card_1221_h200", "block-sort"),
         (entry.TRAIN_CONFIG, "stamp-card"),
     ],
 )
 def test_known_policy_rejects_wrong_joint_layout_before_hardware(config, layout):
     with pytest.raises(ValueError, match="requires action_layout"):
-        Args(robot_recipe="stamp-card", expected_config=config, action_layout=layout).validate()
+        entry.main(Args(robot_recipe="stamp-card", expected_config=config, action_layout=layout))
 
 
 @pytest.mark.parametrize("name", ["block-sort", "stamp-card"])

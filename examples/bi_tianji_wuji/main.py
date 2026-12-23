@@ -24,6 +24,8 @@ TRAIN_CONFIG = "pi05_base_bi_tianji_wuji_block_sort_0925_h100"
 TRAIN_CONFIG_LAYOUTS = {
     TRAIN_CONFIG: "block-sort",
     "pi05_base_bi_tianji_wuji_stamp_card_1120_h200": "stamp-card",
+    "pi05_base_bi_tianji_wuji_stamp_card_1216_h200": "stamp-card",
+    "pi05_base_bi_tianji_wuji_stamp_card_1221_h200": "stamp-card",
 }
 
 
@@ -57,7 +59,7 @@ class Args:
         if expected_layout is not None and self.action_layout != expected_layout:
             raise ValueError(
                 f"Config {self.expected_config!r} requires action_layout={expected_layout!r}, "
-                f"got {self.action_layout!r}; select the matching --args.run"
+                f"got {self.action_layout!r}. Select --args.run {expected_layout}"
             )
         for name in ("runtime_hz", "reset_timeout_s", "inference_timeout_s"):
             value = getattr(self, name)
@@ -110,7 +112,7 @@ def run_episode(environment, policy, args: Args) -> None:
 
 
 def main(args: Args) -> None:
-    """Use --args.run dry-run to check the real camera/state-to-policy path."""
+    """Select --args.run stamp-card or block-sort. Add --args.dry-run to suppress motion commands."""
     args.validate()
     log_path = Path(args.log_file).expanduser()
     log_path.parent.mkdir(parents=True, exist_ok=True)

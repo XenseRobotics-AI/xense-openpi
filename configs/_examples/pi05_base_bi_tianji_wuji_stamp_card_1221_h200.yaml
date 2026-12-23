@@ -7,8 +7,7 @@ model:
   # re-initialises the action projections below.
   action_dim: 64
   action_horizon: 50
-  # Prompt + 58 discretised state values measure 182-236 tokens over all 141,718
-  # frames of Xense/TW-block-sort-0918 (p99 231).
+  # Leave headroom for the prompt and 58 discretised state values.
   max_token_len: 256
   enable_training_time_rtc: false
   batch_image_views: true
@@ -21,26 +20,27 @@ weight_loader:
 ema_decay: null
 data:
   type: LeRobotBiTianjiWujiDataConfig
-  repo_id: Xense/TW-block-sort-0918
+  repo_id: Xense/tianji_wuji_stamp_card_20261221
   base_config:
+    dataset_root: /home/user6/data/vertax42/cache/huggingface/lerobot/Xense/tianji_wuji_stamp_card_20261221
     prompt_from_task: true
-    # The dataset records a depth stream next to each RGB view; the model uses RGB only.
+    # The model uses the head and two wrist RGB streams, not depth or tactile data.
     depth: false
     tactile: false
   # Encode all 58 TCP/finger action dims relative to the current state.
   use_delta_cartesian_actions: true
-  default_prompt: Sort and place the blocks on the tabletop.
+  default_prompt: "Take out the card paper, stamp it, and hand it over."
 lr_schedule:
   type: CosineDecaySchedule
   warmup_steps: 1000
   peak_lr: 5.0e-05
-  decay_steps: 60000
+  decay_steps: 40000
   decay_lr: 5.0e-07
-batch_size: 256
-num_workers: 64
-num_train_steps: 60000
+batch_size: 512
+num_workers: 96
+num_train_steps: 40000
 save_interval: 10000
 keep_period: 10000
 fsdp_devices: 8
-project_name: Tacxense-hubo
+project_name: xense-openpi-hubo
 strict_batch_order: false
