@@ -1,9 +1,9 @@
-# Rebot B601 platform 09, based on the earbuds RTC 8xH100 training config.
+# Rebot B601 platform 09, keycap assembly with RTC.
 # Compute this dataset's normalization stats before training:
-#   python scripts/compute_norm_stats.py --config-name=pi05_base_bi_rebot_09_pick_and_place_rtc_1023_h100
+#   python scripts/compute_norm_stats.py --config-name=pi05_base_bi_rebot_09_assemble_keycaps_rtc_1226_h100
 # Train on 8xH100:
 #   XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 python scripts/train.py \
-#     pi05_base_bi_rebot_09_pick_and_place_rtc_1023_h100 --exp-name=<experiment-name>
+#     pi05_base_bi_rebot_09_assemble_keycaps_rtc_1226_h100 --exp-name=<experiment-name>
 lr_schedule:
   type: CosineDecaySchedule
   warmup_steps: 1000
@@ -29,6 +29,7 @@ data:
   # TCP dimensions 0:9 and 10:19 are relative; grippers 9 and 19 stay absolute.
   use_delta_cartesian_actions: true
   base_config:
+    dataset_root: /root/localstorage/hf_cache/lerobot/Xense/Assemble_Keycaps_1209
     prompt_from_task: true
     tactile: false
   # Matches meta/tasks.parquet; task-derived prompts take precedence.

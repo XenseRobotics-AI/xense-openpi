@@ -1,6 +1,9 @@
 """Exercise the robot adapter and real RTC/runtime wiring without hardware or a server."""
 
 import dataclasses
+import signal
+import sys
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -267,7 +270,7 @@ def test_main_real_runtime_and_broker_without_hardware(monkeypatch, robot, rtc, 
             action_queue_size_to_get_new_actions=49,
         )
     )
-    assert robot.sent
+    assert len(robot.sent) == 3
     assert policy.closed
     assert robot.disconnect_calls == [{}]
     np.testing.assert_allclose([robot.sent[0][key] for key in env.STATE_KEYS], pose_action())
@@ -284,11 +287,61 @@ def test_main_real_runtime_and_broker_without_hardware(monkeypatch, robot, rtc, 
         assert all(kwargs["execution_horizon"] == 50 for _, kwargs in policy.calls)
 
 
+@pytest.mark.parametrize("metadata", [{"memory": {"hist_horizon": 2}}, {"action_space": "xtac_umi"}])
+def test_incompatible_server_rejected_before_connect(monkeypatch, robot, metadata):
+    policy = FakePolicy()
+    monkeypatch.setattr(policy, "get_server_metadata", lambda: metadata)
+    monkeypatch.setattr(main.websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: policy)
+    with pytest.raises(ValueError, match="cannot serve"):
+        main.main(main.Args(robot_recipe="dm-taccap00-09", rtc_enabled=True))
+    assert not robot.connect_calls
+    assert policy.closed
+
+
+@pytest.mark.parametrize("action_hz", [0.0, 30.0])
+def test_interrupt_during_blocked_rtc_warmup(monkeypatch, robot, action_hz):
+    policy = FakePolicy()
+    closed = threading.Event()
+    replies = []
+
+    def blocked_infer(obs, **kwargs):
+        signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        replies.append(closed.wait(timeout=3))
+        return {"actions": np.tile(pose_action(), (50, 1))}
+
+    monkeypatch.setattr(policy._ws, "close", closed.set)
+    monkeypatch.setattr(policy, "infer", blocked_infer)
+    monkeypatch.setattr(main.websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: policy)
+    main.main(main.Args(robot_recipe="dm-taccap00-09-keycaps", rtc_enabled=True, action_hz=action_hz, num_episodes=2))
+    assert replies == [True]
+    assert not robot.sent
+    assert not robot.reset_calls
+    assert robot.disconnect_calls == [{}]
+
+
+def test_second_interrupt_forces_exit(monkeypatch, robot):
+    policy = FakePolicy()
+    monkeypatch.setattr(main.websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: policy)
+    monkeypatch.setattr(main, "os", SimpleNamespace(_exit=sys.exit))
+
+    def interrupt_twice(runtime):
+        handler = signal.getsignal(signal.SIGINT)
+        handler(signal.SIGINT, None)
+        handler(signal.SIGINT, None)
+
+    monkeypatch.setattr(main.runtime_lib.Runtime, "run", interrupt_twice)
+    with pytest.raises(SystemExit) as exc:
+        main.main(main.Args(robot_recipe="dm-taccap00-09"))
+    assert exc.value.code == 1
+    assert not robot.sent
+
+
 def test_rtc_frequency_tracks_consumer_and_cleanup_on_error(monkeypatch, robot):
     policy = FakePolicy()
     broker = main.make_broker(main.Args(rtc_enabled=True, runtime_hz=30, action_hz=60), policy)
     assert broker._frequency_hz == 60
     assert broker._delta_state_dim == 0
+    assert broker._max_inference_delay == 9
     broker.stop()
     monkeypatch.setattr(main.websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: policy)
     del robot.raw["head"]
@@ -297,6 +350,28 @@ def test_rtc_frequency_tracks_consumer_and_cleanup_on_error(monkeypatch, robot):
     assert policy.closed
     assert robot.disconnect_calls == [{}]
     assert not robot.sent
+
+
+def test_decoupled_inference_error_stops_before_retry(monkeypatch, robot):
+    policy = FakePolicy()
+    monkeypatch.setattr(main.websocket_client_policy, "WebsocketClientPolicy", lambda **kwargs: policy)
+    infer = main.rtc_action_chunk_broker.RTCActionChunkBroker.infer
+    calls = []
+
+    def fail_once(broker, obs):
+        calls.append(obs)
+        if len(calls) == 1:
+            raise RuntimeError("RTC action queue timed out")
+        return infer(broker, obs)
+
+    monkeypatch.setattr(main.rtc_action_chunk_broker.RTCActionChunkBroker, "infer", fail_once)
+    with pytest.raises(RuntimeError, match="RTC action queue timed out"):
+        main.main(main.Args(robot_recipe="dm-taccap00-09-keycaps", rtc_enabled=True, action_hz=30, max_episode_steps=1))
+    assert len(calls) == 1
+    assert not robot.sent
+    assert not robot.reset_calls
+    assert policy.closed
+    assert robot.disconnect_calls == [{}]
 
 
 def test_decoupled_camera_failure_stops_actions_and_reaches_caller(monkeypatch, robot):

@@ -1,8 +1,4 @@
-"""Offline tests for the synchronous Runtime — focused on the shutdown path.
-
-The existing Runtime predates this test module; this file covers the
-request_stop() addition introduced for graceful SIGINT handling.
-"""
+"""Offline tests for synchronous runtime step limits and shutdown."""
 
 import threading
 import time
@@ -40,6 +36,12 @@ class FakeAgent(_agent.Agent):
 
     def reset(self) -> None:
         pass
+
+
+def test_step_limit_counts_the_action_just_applied():
+    env = FakeEnv(obs_period_s=0)
+    Runtime(environment=env, agent=FakeAgent(), subscribers=[], num_episodes=2, max_episode_steps=1).run()
+    assert env.applied == [{"actions": 0}, {"actions": 1}]
 
 
 # ---------------------------------------------------------------------------

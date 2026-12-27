@@ -1,0 +1,16 @@
+# python -m examples.bi_rebot_b601_rt.main --args.run assemble-keycaps-rtc --args.host <server>
+# Let the server supply the default prompt from the 1226 keycaps training config.
+robot_recipe: dm-taccap00-09-keycaps
+host: localhost
+port: 8000
+runtime_hz: 30.0
+rtc_enabled: true
+action_queue_size_to_get_new_actions: 20
+execution_horizon: 50
+default_delay: 4
+delay_margin: 2
+blend_steps: 0
+enable_tactile: false
+go_to_start: true
+num_episodes: 1
+max_episode_steps: 1000000

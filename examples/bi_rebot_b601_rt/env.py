@@ -84,6 +84,12 @@ class BiRebotB601RTEnvironment(Environment):
     def request_stop(self) -> None:
         self._stop_requested.set()
 
+    def record_failure(self, error: Exception) -> None:
+        """Stop both loops and preserve the first worker error for the caller."""
+        if not self._stop_requested.is_set():
+            self._failure = error
+            self.request_stop()
+
     @override
     def is_episode_complete(self) -> bool:
         return self._stop_requested.is_set()
@@ -98,8 +104,7 @@ class BiRebotB601RTEnvironment(Environment):
         try:
             return self._get_observation()
         except Exception as error:
-            self._failure = error
-            self.request_stop()
+            self.record_failure(error)
             raise
 
     def _get_observation(self) -> dict:
@@ -158,8 +163,7 @@ class BiRebotB601RTEnvironment(Environment):
             self.robot.send_action(command)
             logger.debug(f"send_action: {(time.monotonic() - t0) * 1000:.2f}ms")
         except Exception as error:
-            self._failure = error
-            self.request_stop()
+            self.record_failure(error)
             raise
 
     def disconnect(self) -> None:

@@ -28,6 +28,7 @@ to match the pace at which we pop from it — i.e. equal to action_hz, not the
 obs loop rate.
 """
 
+from collections.abc import Callable
 import queue
 import threading
 import time
@@ -60,6 +61,8 @@ class PacedBroker(_base_policy.BasePolicy):
             healthy fill level.
         producer_idle_sleep: Seconds to sleep when no obs has been submitted
             yet, before retrying. Tiny; just prevents a tight spin at startup.
+        on_error: Report an inference exception and end production. Without a
+            callback the producer keeps retrying after a short delay.
     """
 
     def __init__(
@@ -68,6 +71,7 @@ class PacedBroker(_base_policy.BasePolicy):
         queue_size: int = 50,
         target_hz: float = 0.0,
         producer_idle_sleep: float = 0.005,
+        on_error: Callable[[Exception], None] | None = None,
     ) -> None:
         self._inner = inner
         self._action_queue: queue.Queue[dict] = queue.Queue(maxsize=queue_size)
@@ -81,6 +85,7 @@ class PacedBroker(_base_policy.BasePolicy):
         self._producer_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._producer_idle_sleep = producer_idle_sleep
+        self._on_error = on_error
 
     # ------------------------------------------------------------------
     # BasePolicy passthrough for warmup/reset
@@ -175,6 +180,11 @@ class PacedBroker(_base_policy.BasePolicy):
             try:
                 action = self._inner.infer(obs)
             except Exception as e:
+                if self._stop_event.is_set():
+                    break
+                if self._on_error is not None:
+                    self._on_error(e)
+                    break
                 logger.error(f"Inner broker.infer raised: {e}; sleeping briefly")
                 time.sleep(0.05)
                 continue

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """BiRebot B601 RT inference with optional real-time chunking (RTC).
 
+python -m examples.bi_rebot_b601_rt.main --args.run assemble-keycaps-rtc --args.host <server>
 python -m examples.bi_rebot_b601_rt.main --args.run pick-and-place-rtc --args.host <server>
 python -m examples.bi_rebot_b601_rt.main --args.run dry-run --args.host <server>
 """
@@ -127,6 +128,8 @@ def make_broker(args: Args, policy):
             blend_steps=args.blend_steps,
             default_delay=args.default_delay,
             delay_margin=args.delay_margin,
+            # The B601 pi0.5 checkpoints sample delays from [0, max_delay=10).
+            max_inference_delay=9,
             dry_run=args.dry_run,
             # Server applies the Rebot delta mask (9 TCP, gripper, 9 TCP, gripper)
             # and normalization to the absolute prefix using the current state.
@@ -154,7 +157,13 @@ def main(args: Args) -> None:
     paced = None
     previous_handler = None
     try:
-        logger.info(f"Server metadata: {ws.get_server_metadata()}")
+        metadata = ws.get_server_metadata()
+        logger.info(f"Server metadata: {metadata}")
+        # Older B601 servers advertise no metadata or a single-frame memory window.
+        if metadata.get("memory", {}).get("hist_horizon", 1) > 1:
+            raise ValueError("A multi-frame memory policy cannot serve the B601 RT client")
+        if metadata.get("action_space") == "xtac_umi":
+            raise ValueError("An XTac-UMI policy cannot serve the B601 RT client")
         environment = BiRebotB601RTEnvironment(
             config,
             go_to_start=args.go_to_start,
@@ -173,12 +182,14 @@ def main(args: Args) -> None:
 
         def signal_handler(sig, frame):
             if stopping.is_set():
-                logger.warning("Second Ctrl+C: forcing exit before cleanup completes")
+                logger.warn("Second Ctrl+C: forcing exit before cleanup completes")
                 os._exit(1)
             stopping.set()
             environment.request_stop()
             if runtime is not None:
                 runtime.request_stop()
+            if args.rtc_enabled and broker is not None:
+                broker.request_stop()
             logger.info("Stopping inference; press Ctrl+C again to force exit")
 
         previous_handler = signal.signal(signal.SIGINT, signal_handler)
@@ -188,7 +199,10 @@ def main(args: Args) -> None:
             broker = make_broker(args, ws)
             if args.action_hz > 0:
                 paced = paced_broker.PacedBroker(
-                    inner=broker, queue_size=args.paced_queue_size, target_hz=args.action_hz
+                    inner=broker,
+                    queue_size=args.paced_queue_size,
+                    target_hz=args.action_hz,
+                    on_error=environment.record_failure,
                 )
                 runtime = decoupled_runtime.DecoupledRuntime(
                     environment=environment,
@@ -208,7 +222,11 @@ def main(args: Args) -> None:
                     num_episodes=1,
                     max_episode_steps=args.max_episode_steps,
                 )
-            runtime.run()
+            try:
+                runtime.run()
+            except InterruptedError:
+                if not stopping.is_set():
+                    raise
             environment.raise_if_failed()
             if stopping.is_set():
                 break
@@ -217,8 +235,8 @@ def main(args: Args) -> None:
                 # an in-flight reply must never repopulate a reset RTC broker.
                 if paced is not None:
                     paced.stop()
-                if args.rtc_enabled:
-                    broker.stop()
+                if args.rtc_enabled and not broker.stop():
+                    raise RuntimeError("RTC worker still using the policy connection. Cannot start another episode.")
                 broker = None
                 paced = None
     finally:
