@@ -3,7 +3,7 @@ host: 192.168.50.87
 port: 8000
 expected_config: pi05_base_bi_tianji_wuji_stamp_card_1228_h200
 action_layout: stamp-card
-task: "Take out the card paper, stamp it, and hand it over."
+task: "Take out the card paper, stamp it, and hand it over"
 dry_run: false
 reset_on_start: true
 runtime_hz: 30
@@ -16,5 +16,6 @@ execution_horizon: 50
 blend_steps: 0
 default_delay: 4
 delay_margin: 2
+max_inference_delay: 9
 num_episodes: 1
 log_file: logs/bi_tianji_wuji_stamp_card.log

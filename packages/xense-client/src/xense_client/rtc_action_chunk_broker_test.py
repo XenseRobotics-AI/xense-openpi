@@ -104,6 +104,82 @@ def test_fail_fast_snapshots_prefix_and_merges_at_count_consumed_during_rpc(monk
             broker.stop()
 
 
+@pytest.mark.parametrize(
+    ("fail_fast", "delay_cap", "consumed", "sent_delay"),
+    [(True, 9, 9, 9), (True, 9, 12, 9), (False, None, 12, 11)],
+    ids=["clipped-and-merged", "clipped-and-rejected", "legacy-uncapped-merge"],
+)
+def test_refill_delay_cap_and_merge_policy(monkeypatch, fail_fast, delay_cap, consumed, sent_delay):
+    rpc_started = threading.Event()
+    response_ready = threading.Event()
+    merged = threading.Event()
+    logger = Mock(spec=rtc_action_chunk_broker.logger)
+    monkeypatch.setattr(rtc_action_chunk_broker, "logger", logger)
+    warning = getattr(logger, "warning", None) or logger.warn
+
+    def infer(obs, **kwargs):
+        if policy.infer.call_count < 3:
+            return warmup_reply(obs, **kwargs)
+        rpc_started.set()
+        assert response_ready.wait(2)
+        return action_chunk(1000, kwargs["prev_chunk_left_over"], kwargs["inference_delay"])
+
+    policy = Mock(infer=Mock(side_effect=infer))
+    cap_option = {} if delay_cap is None else {"max_inference_delay": delay_cap}
+    broker = RTCActionChunkBroker(policy, fail_fast=fail_fast, delay_margin=7, dry_run=True, **cap_option)
+    queue = broker._action_queue
+    merge = queue.merge
+
+    def signal_merge(**kwargs):
+        merge(**kwargs)
+        if policy.infer.call_count == 3:
+            merged.set()
+
+    monkeypatch.setattr(queue, "merge", signal_merge)
+    try:
+        broker.warmup({})
+        assert [call.kwargs["inference_delay"] for call in policy.infer.call_args_list] == [4, 4]
+        for _ in range(30):
+            broker.infer({})
+
+        assert rpc_started.wait(2)
+        request = policy.infer.call_args.kwargs
+        assert request["inference_delay"] == sent_delay
+        prefix = request["prev_chunk_left_over"]
+        np.testing.assert_array_equal(prefix[:, 0], np.arange(130, 150))
+        executed = [broker.infer({})["actions"] for _ in range(consumed)]
+        np.testing.assert_array_equal(executed, prefix[:consumed])
+        old_queue, old_original_queue = queue.queue, queue.original_queue
+        response_ready.set()
+
+        if fail_fast and consumed > sent_delay:
+            assert broker._stop_event.wait(2)
+            with pytest.raises(RuntimeError, match="Actual delay of 12 exceeds the frozen prefix length of 9"):
+                broker.infer({})
+            assert not merged.is_set()
+            assert queue.queue is old_queue
+            assert queue.original_queue is old_original_queue
+            assert queue.qsize() == 20 - consumed
+        else:
+            assert merged.wait(2)
+            assert broker.infer({})["actions"][0] == 1000 + consumed
+
+        if delay_cap is None:
+            warning.assert_not_called()
+        else:
+            warning.assert_called_once()
+            assert "max_inference_delay=9" in warning.call_args.args[0]
+    finally:
+        response_ready.set()
+        broker.stop()
+
+
+@pytest.mark.parametrize("cap", [-1, 3, True, 9.5])
+def test_delay_cap_must_cover_warmup_delay(cap):
+    with pytest.raises(ValueError, match="max_inference_delay"):
+        RTCActionChunkBroker(Mock(), default_delay=4, max_inference_delay=cap)
+
+
 @pytest.mark.parametrize(("entrypoint", "results"), [("warmup", []), ("infer", [action_chunk()])])
 def test_fail_fast_reports_original_warmup_error_without_retries(entrypoint, results):
     error = ValueError("synthetic chunk validation failure")

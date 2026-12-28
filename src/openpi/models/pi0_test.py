@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
 import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 import openpi.models.gemma as _gemma
 import openpi.models.pi0 as _pi0
@@ -27,6 +30,52 @@ def test_encode_image_views_as_batch_matches_separate_calls():
     assert actual.keys() == expected.keys()
     for name in images:
         assert jnp.array_equal(actual[name], expected[name])
+
+
+def test_training_time_rtc_loss_averages_postfix_equally_in_jax_and_pytorch(monkeypatch):
+    import torch
+
+    from openpi.models_pytorch import pi0_pytorch
+
+    # Distinct errors across action dimensions and steps expose both reductions.
+    # The last row exercises an empty postfix without changing the batch shape.
+    delays = np.array([0, 3, 4], dtype=np.int32)
+    predictions = np.tile(np.array([[[1, 3], [2, 4], [3, 5], [4, 6]]], dtype=np.float32), (3, 1, 1))
+    expected = np.array([[5, 10, 17, 26], [0, 0, 0, 104], [0, 0, 0, 0]], dtype=np.float32)
+    batch, horizon, _ = predictions.shape
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        monkeypatch.setattr(jax.random, "randint", lambda *args: jnp.asarray(delays))
+        monkeypatch.setattr(jax.random, "normal", lambda _, shape: jnp.zeros(shape))
+        jax_model = SimpleNamespace(
+            _max_delay=horizon + 1,
+            action_horizon=horizon,
+            embed_prefix=lambda _: (None, jnp.ones((batch, 1), dtype=bool), jnp.zeros(1, dtype=bool)),
+            embed_suffix=lambda *_: (None, jnp.ones((batch, horizon), dtype=bool), jnp.ones(horizon, dtype=bool), None),
+            PaliGemma=SimpleNamespace(llm=lambda *args, **kwargs: ((None, jnp.asarray(predictions)), None)),
+            action_out_proj=lambda x: x,
+        )
+        jax_loss = _pi0.Pi0._compute_loss_training_time_rtc(
+            jax_model, jax.random.key(0), None, jnp.zeros_like(predictions)
+        )
+
+    monkeypatch.setattr(torch, "randint", lambda **kwargs: torch.as_tensor(delays, device=kwargs["device"]))
+    torch_model = SimpleNamespace(
+        _max_delay=horizon + 1,
+        embed_prefix=lambda *_: (None, None, None),
+        embed_suffix=lambda *_: (None, None, None, None),
+        _run_prefix_suffix=lambda *_: torch.from_numpy(predictions),
+    )
+    zeros = torch.zeros_like(torch.from_numpy(predictions))
+    torch_loss = pi0_pytorch.PI0Pytorch._compute_loss_training_time_rtc(
+        torch_model, None, None, None, None, None, zeros, noise=zeros
+    )
+
+    for loss in (np.asarray(jax_loss), torch_loss.numpy()):
+        assert loss.shape == (batch, horizon)
+        np.testing.assert_array_equal(loss, expected)
+        # A batch with delays 0 and ah - 1 gives each sample the same weight.
+        assert loss[:2].mean() == (14.5 + 26.0) / 2
 
 
 def _get_frozen_state(config: _pi0_config.Pi0Config) -> nnx.State:

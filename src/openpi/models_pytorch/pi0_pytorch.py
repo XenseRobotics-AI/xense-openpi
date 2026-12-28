@@ -445,9 +445,8 @@ class PI0Pytorch(nn.Module):
         length ``delay`` that conditions the model. Only the postfix tokens
         are noised (per-action timestep is masked to 0 inside the prefix) and
         only the postfix contributes to the loss. Returns a (b, ah) tensor
-        whose prefix entries are 0 — averaging by total elements would dilute
-        the signal, so we already divide each row by the count of valid
-        postfix positions.
+        with zero prefix entries and each row scaled so its mean is the
+        mean loss over valid postfix positions.
         """
         b, ah, _ad = actions.shape
         device = actions.device
@@ -486,10 +485,10 @@ class PI0Pytorch(nn.Module):
             adarms_cond,
         )
 
-        sq = (v_t - u_t) ** 2  # (b, ah, ad)
-        action_postfix_mask = (~action_prefix_mask).unsqueeze(-1).to(sq.dtype)  # (b, ah, 1)
-        loss = (sq * action_postfix_mask).sum(dim=-1) / (action_postfix_mask.sum(dim=-1) + 1e-8)
-        return loss
+        loss = ((v_t - u_t) ** 2).mean(dim=-1)
+        action_postfix_mask = ~action_prefix_mask
+        postfix_count = action_postfix_mask.sum(dim=-1, keepdim=True)
+        return torch.where(action_postfix_mask, loss * (ah / postfix_count.clamp_min(1)), 0.0)
 
     @torch.no_grad()
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:

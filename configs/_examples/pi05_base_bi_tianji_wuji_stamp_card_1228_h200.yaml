@@ -7,9 +7,11 @@ model:
   # re-initialises the action projections below.
   action_dim: 64
   action_horizon: 50
-  # Leave headroom for the prompt and 58 discretised state values.
-  max_token_len: 256
+  # Leave room for the action marker after the prompt and 58 discretised state values.
+  max_token_len: 320
   enable_training_time_rtc: true
+  # Exclusive upper bound. Training samples delays from 0 through 9 steps.
+  max_delay: 10
   batch_image_views: true
 weight_loader:
   type: WujiWeightLoader
@@ -29,7 +31,7 @@ data:
     tactile: false
   # Encode all 58 TCP/finger action dims relative to the current state.
   use_delta_cartesian_actions: true
-  default_prompt: "Take out the card paper, stamp it, and hand it over."
+  default_prompt: "Take out the card paper, stamp it, and hand it over"
 lr_schedule:
   type: CosineDecaySchedule
   warmup_steps: 1000

@@ -30,12 +30,10 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         The model freezes the FIRST ``inference_delay`` actions of the newly
         generated chunk as a copy of ``prev_chunk_left_over`` (the frozen
         prefix). At merge time the queue truncates at ``real_delay`` (the
-        steps actually consumed during inference). For smooth transitions we
-        need ``real_delay <= estimated_delay`` so the truncation point falls
-        inside the frozen prefix (where new_actions == old_actions byte for
-        byte). To achieve this, we take the MAX of the recent real delays
-        and add ``delay_margin`` on top, rather than using just the last
-        observed delay.
+        steps actually consumed during inference). To cover those steps with
+        the frozen prefix, estimate delay from the maximum of the recent
+        real delays plus ``delay_margin``. Fail-fast mode rejects a refill if
+        the consumed steps exceed the frozen prefix length.
 
     Args:
         policy: The underlying policy (e.g., WebsocketClientPolicy).
@@ -49,14 +47,15 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         default_delay: Fallback ``inference_delay`` used during warmup and
             before any real delay has been measured.
         delay_margin: Safety margin added on top of ``max(recent_real_delays)``
-            when computing the delay sent to the model. Larger values are
-            safer (guarantee real_delay <= estimated_delay) but shrink the
-            usable denoised postfix. 2 is a reasonable default for latencies
-            that jitter by a couple of control steps.
+            when computing the delay sent to the model. Larger values cover
+            more latency variation but shrink the usable denoised postfix.
         delay_history_size: Number of past real delays tracked for the max.
         dry_run: If True, each infer() includes ``rtc_metrics`` (delay, round-trip ms, etc.).
         fail_fast: Use a fresh broker per episode, start from the head of the
-            warmup chunk, and end the episode on inference failure or starvation.
+            warmup chunk, and end the episode on inference failure, starvation,
+            or a refill that took more steps than the frozen prefix covers.
+        max_inference_delay: Optional upper bound on the delay sent to the model.
+            Set it to the largest trained delay. Must cover default_delay.
     """
 
     def __init__(
@@ -73,13 +72,20 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         dry_run: bool = False,
         delta_state_dim: int = 0,
         fail_fast: bool = False,
+        max_inference_delay: int | None = None,
     ):
+        if max_inference_delay is not None:
+            if isinstance(max_inference_delay, bool) or not isinstance(max_inference_delay, int):
+                raise ValueError("max_inference_delay must be a nonnegative integer or None")
+            if not 0 <= default_delay <= max_inference_delay:
+                raise ValueError("max_inference_delay must be nonnegative and cover default_delay")
         self._policy = policy
         self._frequency_hz = frequency_hz
         self._time_per_chunk = 1.0 / frequency_hz
         self._action_queue_size_to_get_new_actions = action_queue_size_to_get_new_actions
         self._execution_horizon = execution_horizon
         self._default_delay = default_delay
+        self._max_inference_delay = max_inference_delay
         self._delay_margin = max(0, int(delay_margin))
         # Retained for compatibility with existing call sites. RTC prefixes are
         # now transformed on the policy server using the training input
@@ -133,6 +139,12 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
             raise self._failure
         if self._stop_event.is_set():
             raise RuntimeError("RTCActionChunkBroker has stopped. Use a new broker.")
+
+    def raise_if_failed(self) -> None:
+        """Report a background failure, including after the broker is stopped."""
+        with self._state_lock:
+            if self._failure is not None:
+                raise self._failure
 
     def _fail(self, error: BaseException) -> None:
         # Caller holds _state_lock. Preserve the first terminal outcome.
@@ -198,6 +210,8 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                             else:
                                 prev_chunk_left_over = self._warmup_prev_chunk[-prefix_length:]
                             estimated_delay_steps = self._default_delay
+                            if self._max_inference_delay is not None:
+                                estimated_delay_steps = min(estimated_delay_steps, len(prev_chunk_left_over))
                             logger.info(
                                 f"🔥 WARMUP Phase 2: Second inference with prev_chunk. "
                                 f"Sending prev_chunk_left_over shape: {prev_chunk_left_over.shape}, "
@@ -206,15 +220,6 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                     else:
                         # ===== NORMAL OPERATION =====
                         # Conservative estimated_delay: max(recent real delays) + margin.
-                        #
-                        # Why conservative? The model freezes new_actions[0:estimated_delay]
-                        # as an exact copy of prev_chunk_left_over. At merge time the queue
-                        # truncates at real_delay. If real_delay <= estimated_delay the
-                        # truncation point lies inside the frozen prefix, so the first
-                        # action executed from the new chunk is identical to what the
-                        # old queue would have returned -> zero discontinuity. Using the
-                        # raw last delay (as before) makes real_delay > estimated_delay
-                        # about half the time, which causes jitter.
                         if self._recent_real_delays:
                             base_delay = max(self._recent_real_delays)
                             estimated_delay_steps = base_delay + self._delay_margin
@@ -227,9 +232,17 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                         # actions as prefix.
                         if not self._fail_fast:
                             current_qsize = self._action_queue.qsize()
-                        if current_qsize > 0:
+                        if current_qsize > 0 or self._max_inference_delay is not None:
                             estimated_delay_steps = min(estimated_delay_steps, current_qsize)
                         estimated_delay_steps = max(0, estimated_delay_steps)
+                        if self._max_inference_delay is not None and estimated_delay_steps > self._max_inference_delay:
+                            # The hardware environment uses spdlog, which exposes warn().
+                            warn = getattr(logger, "warning", None) or logger.warn
+                            warn(
+                                f"RTC: estimated inference_delay={estimated_delay_steps} exceeds "
+                                f"max_inference_delay={self._max_inference_delay}. Clipping the request."
+                            )
+                            estimated_delay_steps = self._max_inference_delay
 
                         if not self._fail_fast:
                             # Fixed length keeps the JAX shape stable across requests.
@@ -355,6 +368,14 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                         if self._fail_fast and self._stop_event.is_set():
                             return
                         real_delay_before_merge = self._action_queue.get_action_index() - action_index_before_inference
+                        if self._fail_fast and real_delay_before_merge > estimated_delay_steps:
+                            error = RuntimeError(
+                                f"RTCActionChunkBroker: Actual delay of {real_delay_before_merge} exceeds "
+                                f"the frozen prefix length of {estimated_delay_steps} (in action steps)."
+                            )
+                            # Publish the failure before releasing the lock shared with pops and shutdown.
+                            self._fail(error)
+                            raise error
                         self._action_queue.merge(
                             new_original_actions=queued_actions,
                             new_processed_actions=processed_actions,

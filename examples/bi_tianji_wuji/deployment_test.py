@@ -336,7 +336,7 @@ def test_stamp_card_recording_settings():
     assert config["model"]["action_horizon"] == args.execution_horizon
     assert config["data"]["default_prompt"] == args.task
     assert args.action_layout == args.robot_recipe == "stamp-card"
-    assert args.task == "Take out the card paper, stamp it, and hand it over."
+    assert args.task == "Take out the card paper, stamp it, and hand it over"
     assert (args.runtime_hz, args.action_horizon) == (30, 50)
     assert args.max_episode_steps == Args().max_episode_steps
     assert (args.execution_horizon, args.action_queue_size_to_get_new_actions) == (50, 20)
@@ -497,7 +497,9 @@ def test_stamp_card_dry_run_uses_same_rtc_policy_without_motion():
 
 def test_stamp_card_enables_rtc_and_cli_can_disable_it():
     argv = ["--args.run", "stamp-card"]
-    assert run_config.load_defaults(Args, RUNS_DIR, argv).rtc_enabled is True
+    defaults = run_config.load_defaults(Args, RUNS_DIR, argv)
+    assert defaults.rtc_enabled is True
+    assert defaults.max_inference_delay == 9
     args = run_config.cli(entry.main, Args, RUNS_DIR, [*argv, "--args.no-rtc-enabled"])
     args.validate()
     assert args.rtc_enabled is False
@@ -512,6 +514,12 @@ def test_stamp_card_enables_rtc_and_cli_can_disable_it():
         ("default_delay", 21),
         ("delay_margin", -1),
         ("blend_steps", True),
+        ("max_inference_delay", -1),
+        ("max_inference_delay", True),
+        ("max_inference_delay", 9.5),
+        ("max_inference_delay", 0),
+        ("max_inference_delay", 3),
+        ("max_inference_delay", 50),
     ],
 )
 def test_invalid_rtc_settings_fail_before_connect(field, value):
@@ -610,7 +618,7 @@ def test_rtc_new_episode_after_interrupt_starts_with_an_empty_queue(rtc_calls):
 def test_rtc_warmup_and_absolute_prefix_with_fresh_observations_across_refill(monkeypatch, rtc_calls):
     from xense_client.action_queue import ActionQueue
 
-    args = rtc_args(runtime_hz=120, max_episode_steps=53)
+    args = rtc_args(runtime_hz=120, max_episode_steps=53, max_inference_delay=1)
     priming, initial, refill = (rtc_chunk(start) for start in (0.1, 0.6, 1.1))
     refill_requested = Event()
     action_during_refill = Event()
@@ -676,11 +684,11 @@ def test_rtc_warmup_and_absolute_prefix_with_fresh_observations_across_refill(mo
     np.testing.assert_array_equal(requests[1][1], priming[:2])
     np.testing.assert_array_equal(applied[0], priming[0])
     refill_state, prefix, delay, applied_count = requests[2]
-    assert delay == 2
+    assert delay == args.max_inference_delay == 1
     assert 0 < applied_count <= 48
     assert refill_state[0] > reads[0][0]
     np.testing.assert_array_equal(prefix, initial[-2:])
-    np.testing.assert_array_equal(applied, np.concatenate([priming[:1], initial[1:], refill[2:5]]))
+    np.testing.assert_array_equal(applied, np.concatenate([priming[:1], initial[1:49], refill[1:5]]))
 
 
 @pytest.mark.parametrize(
@@ -693,6 +701,7 @@ def test_rtc_warmup_and_absolute_prefix_with_fresh_observations_across_refill(mo
         ("timeout", False),
         ("invalid-tail", True),
         ("timeout", True),
+        ("delay-overrun", True),
     ],
 )
 def test_rtc_main_dry_run_and_failure_cleanup(monkeypatch, tmp_path, rtc_calls, scenario, during_refill):
@@ -703,6 +712,22 @@ def test_rtc_main_dry_run_and_failure_cleanup(monkeypatch, tmp_path, rtc_calls, 
         log_file=str(tmp_path / "rtc.log"),
     )
     robot = fake_robot()
+    if scenario == "delay-overrun":
+        args = dataclasses.replace(
+            args, action_queue_size_to_get_new_actions=3, max_inference_delay=1, max_episode_steps=49
+        )
+        refill_requested = Event()
+        final_action_sent = Event()
+
+        def send_final_actions(_):
+            if robot.send_action.call_count == 47:
+                assert refill_requested.wait(timeout=2)
+            if robot.send_action.call_count == args.max_episode_steps:
+                final_action_sent.set()
+                assert rtc_calls.brokers[0]._stop_event.wait(timeout=2)
+
+        robot.send_action.side_effect = send_final_actions
+
     priming = rtc_chunk(0.1)
     initial = rtc_chunk(0.6)
     bad_chunk = rtc_chunk(1.1)
@@ -715,6 +740,9 @@ def test_rtc_main_dry_run_and_failure_cleanup(monkeypatch, tmp_path, rtc_calls, 
         final_request = index == len(outcomes) - 1
         if final_request and scenario == "timeout":
             raise TimeoutError("policy receive timed out")
+        if final_request and scenario == "delay-overrun":
+            refill_requested.set()
+            assert final_action_sent.wait(timeout=2)
         actions = echo_rtc_prefix(outcomes[index], prev_chunk_left_over, inference_delay)
         if final_request and scenario == "prefix-mismatch":
             actions[0, 0] += 0.25
@@ -748,6 +776,7 @@ def test_rtc_main_dry_run_and_failure_cleanup(monkeypatch, tmp_path, rtc_calls, 
             "invalid-tail": (ValueError, r"step=49, l_index_finger_mcp_abd\.pos=35"),
             "prefix-mismatch": ((ValueError, RuntimeError), r"(?i)prefix"),
             "short": (ValueError, r"\(49, 58\)"),
+            "delay-overrun": (RuntimeError, "Actual delay of 2 exceeds the frozen prefix length of 1"),
         }[scenario]
         with pytest.raises(error, match=message):
             run_rtc_bounded(entry.main, args)

@@ -326,13 +326,12 @@ class Pi0(_model.BaseModel):
             adarms_cond=[None, adarms_cond],
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-        loss = (v_t - u_t) ** 2
+        loss = jnp.mean((v_t - u_t) ** 2, axis=-1)
 
-        # compute the loss on the postfix only
-        # Use action_prefix_mask (not prefix_input_mask which is for transformer)
-        action_postfix_mask = jnp.logical_not(action_prefix_mask)[:, :, None]
-        loss = jnp.sum(loss * action_postfix_mask, axis=-1) / (jnp.sum(action_postfix_mask, axis=-1) + 1e-8)
-        return loss
+        # Keep zero prefix entries while making the mean of each row its postfix mean.
+        action_postfix_mask = ~action_prefix_mask
+        postfix_count = action_postfix_mask.sum(axis=-1, keepdims=True)
+        return jnp.where(action_postfix_mask, loss * (ah / jnp.maximum(postfix_count, 1)), 0.0)
 
     @override
     def sample_actions(

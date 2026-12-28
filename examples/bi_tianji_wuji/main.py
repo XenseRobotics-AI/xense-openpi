@@ -60,6 +60,7 @@ class Args:
     blend_steps: int = 0
     default_delay: int = 4
     delay_margin: int = 2
+    max_inference_delay: int | None = 9
 
     def validate(self) -> None:
         if not self.robot_recipe:
@@ -84,6 +85,12 @@ class Args:
             raise ValueError("This checkpoint predicts 50 steps; action_horizon must be <= 50")
         if not isinstance(self.rtc_enabled, bool):
             raise ValueError("rtc_enabled must be a boolean")
+        if self.max_inference_delay is not None and (
+            not isinstance(self.max_inference_delay, int)
+            or isinstance(self.max_inference_delay, bool)
+            or self.max_inference_delay < 0
+        ):
+            raise ValueError("max_inference_delay must be a nonnegative integer or None")
         if self.rtc_enabled:
             for name in (
                 "execution_horizon",
@@ -101,6 +108,10 @@ class Args:
                 raise ValueError("action_queue_size_to_get_new_actions must be positive and below execution_horizon")
             if not 1 <= self.default_delay <= self.action_queue_size_to_get_new_actions:
                 raise ValueError("default_delay must be positive and at most action_queue_size_to_get_new_actions")
+            if self.max_inference_delay is not None and not (
+                self.default_delay <= self.max_inference_delay < self.execution_horizon
+            ):
+                raise ValueError("max_inference_delay must be at least default_delay and below execution_horizon")
             if self.blend_steps > self.execution_horizon:
                 raise ValueError("blend_steps must be <= execution_horizon")
 
@@ -188,6 +199,7 @@ def _run_rtc_episode(environment, policy, args: Args) -> None:
         blend_steps=args.blend_steps,
         default_delay=args.default_delay,
         delay_margin=args.delay_margin,
+        max_inference_delay=args.max_inference_delay,
         dry_run=args.dry_run,
         fail_fast=True,
     )
@@ -225,6 +237,7 @@ def _run_rtc_episode(environment, policy, args: Args) -> None:
             broker.stop()
     # A refill can fail after the final infer() call. The thread has joined,
     # so catch that failure before main can reuse the connection.
+    broker.raise_if_failed()
     if validated_policy.failure is not None:
         raise validated_policy.failure
 
@@ -288,9 +301,10 @@ def main(args: Args) -> None:
 
         broker_path = inspect.getfile(RTCActionChunkBroker)
         logger.info("RTC broker: %s", broker_path)
-        if "fail_fast" not in inspect.signature(RTCActionChunkBroker).parameters:
+        missing = {"fail_fast", "max_inference_delay"} - inspect.signature(RTCActionChunkBroker).parameters.keys()
+        if missing:
             raise RuntimeError(
-                f"Incompatible RTC broker at {broker_path} (missing fail_fast). "
+                f"Incompatible RTC broker at {broker_path} (missing {', '.join(sorted(missing))}). "
                 "Start a fresh Python process using this checkout's packages/xense-client/src."
             )
 

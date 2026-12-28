@@ -198,8 +198,10 @@ dry-run 仍连接并使能驱动：Wuji 底层会发送当前位置保持命令�
   队列剩余 20 步（`action_queue_size_to_get_new_actions`）时开始后台预取。
   前缀使用待执行的 58 维绝对目标，服务端按当前观测转换。预测延迟以动作步数计，
   `default_delay` 为 4，`delay_margin` 为 2，默认不混合动作（`blend_steps: 0`）。
-  模型仅冻结前 `inference_delay` 步。当前训练配置的 `max_delay` 默认为 10，
-  训练覆盖 0–9 步。若日志里的 `estimated_delay_steps` 达到 10 或更大，请检查推理和网络延迟。
+  模型仅冻结前 `inference_delay` 步。当前训练配置设定 `model.max_delay: 10`，覆盖 0–9 步。
+  客户端的 `max_inference_delay: 9` 对应训练上限 `model.max_delay - 1`，估计超过上限时会截断并记录 warning。
+  若更新 checkpoint 并提高 `model.max_delay`，需同步调整客户端上限。
+  实际消耗步数超过本次发送的 `inference_delay` 时，客户端丢弃该块、终止本轮并保持位置。
   第二次预热从第一块的起始位置取前缀。正常换块时不调用 `cancel()`。
   每次返回的 50×58 维动作块均检查限位和已冻结的前缀。校验失败、请求异常或队列耗尽时终止本轮。
   查看日志中的 `frozen_steps` 可确认回传前缀已通过检查。首次请求没有前缀，值为 0。
