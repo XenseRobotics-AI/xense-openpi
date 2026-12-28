@@ -191,7 +191,8 @@ dry-run 仍连接并使能驱动：Wuji 底层会发送当前位置保持命令�
 - 图像为三路（head、left_wrist、right_wrist）uint8 RGB，等比例补边至 224×224，发送 CHW。
 - 服务端完成归一化、离散状态 token 化、delta 到 absolute 的恢复及 padding 裁剪
   （`use_delta_cartesian_actions: true`，TCP 18 维与手指 40 维均相对当前 state 做 delta）；
-  上位机直接发送返回的绝对目标，不做额外 delta 累加或手指 0–1 裁剪。
+  上位机按绝对目标执行，不做额外 delta 累加。手指目标越过 URDF 限位最多 0.05 rad 时裁回限位，
+  超过该容差则拒绝整块，详见[推理限位说明](SAFETY.md)。
 - 盖章默认使用 RTC。预热时保持位置，执行时每步读取观测并以 30 Hz 为目标频率取出一条动作。
   模型每块输出 50 步，`execution_horizon` 按协议传给服务端，不能改变模型的输出长度。
   队列剩余 20 步（`action_queue_size_to_get_new_actions`）时开始后台预取。

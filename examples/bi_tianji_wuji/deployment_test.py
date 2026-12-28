@@ -233,6 +233,54 @@ def test_chunk_limits_use_names_and_do_not_reject_velocity_or_rewrite():
     np.testing.assert_array_equal(guard.validate(chunk), chunk)
 
 
+@pytest.mark.parametrize("keys", [ACTION_KEYS, STAMP_CARD_ACTION_KEYS])
+def test_finger_margin_clips_both_ends_without_changing_raw_chunk(keys):
+    guard = safety.ChunkLimits(keys)
+    limits = safety.load_finger_limits()
+    bounds = np.array([limits[key.removesuffix(".pos")] for key in keys[18:]])
+    chunk = valid_chunk(3)
+    chunk[0, 18:] = bounds[:, 0] - 0.05
+    chunk[1, 18:] = bounds[:, 1] + 0.05
+    chunk[2, 18:] = bounds.mean(axis=1)
+    original = chunk.copy()
+    expected = chunk.copy()
+    expected[:2, 18:] = bounds.T
+    np.testing.assert_array_equal(guard.validate(chunk), expected)
+    np.testing.assert_array_equal(chunk, original)
+
+
+@pytest.mark.parametrize(("endpoint", "offset"), [(0, -0.0501), (1, 0.0501)])
+def test_finger_overshoot_beyond_margin_rejects_whole_chunk(endpoint, offset):
+    robot = fake_robot()
+    env = TianjiWujiEnvironment(robot, dry_run=False)
+    chunk = valid_chunk()
+    chunk[:, 18:] = 0
+    chunk[-1, -1] = safety.load_finger_limits()["r_thumb_ip"][endpoint] + offset
+    policy = Mock(infer=Mock(return_value={"actions": chunk}))
+    with pytest.raises(ValueError, match=r"step=49, r_thumb_ip\.pos=.*allowed=.*URDF="):
+        run_episode(env, policy, Args(robot_recipe="block-sort", action_horizon=1, max_episode_steps=1))
+    robot.send_action.assert_not_called()
+
+
+def test_rtc_clips_overshoot_without_masking_frozen_prefix_mismatch(monkeypatch):
+    limits = safety.load_finger_limits()
+    limits["l_index_finger_pip"] = (-1.047, 2.094)
+    monkeypatch.setattr(safety, "load_finger_limits", lambda: limits)
+    env = TianjiWujiEnvironment(fake_robot(), dry_run=False, action_layout="stamp-card")
+    chunk = valid_chunk()
+    chunk[:, 18:] = 0
+    pip = STAMP_CARD_ACTION_KEYS.index("l_index_finger_pip.pos")
+    chunk[17, pip] = 2.09649
+    policy = entry._ValidatedRTCPolicy(env, Mock(infer=Mock(return_value={"actions": chunk})))
+    result = policy.infer({}, prev_chunk_left_over=None, inference_delay=0, execution_horizon=50)
+    assert result["actions"][17, pip] == np.float32(2.094)
+
+    prefix = result["actions"][17:18]
+    chunk[0] = chunk[17]
+    with pytest.raises(ValueError, match="frozen action prefix"):
+        policy.infer({}, prev_chunk_left_over=prefix, inference_delay=1, execution_horizon=50)
+
+
 @pytest.mark.parametrize("failure", ["short", "late_nan", "timeout"])
 def test_bad_chunk_never_partially_executes(failure):
     robot = fake_robot()

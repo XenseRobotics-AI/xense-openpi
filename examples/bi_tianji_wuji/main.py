@@ -148,8 +148,9 @@ class _ValidatedRTCPolicy:
         actions = self._environment.validate_chunk(result["actions"])
         if actions.shape != (50, 58):
             raise ValueError(f"Expected a full RTC action chunk with shape (50, 58), got {actions.shape}")
+        # Check the server response before clipping can conceal a prefix mismatch.
         if frozen_prefix is not None and not np.allclose(
-            actions[:inference_delay], frozen_prefix, rtol=1e-5, atol=1e-6
+            np.asarray(result["actions"])[:inference_delay], frozen_prefix, rtol=1e-5, atol=1e-6
         ):
             raise ValueError(
                 "RTC frozen action prefix does not match the sent absolute actions. "
