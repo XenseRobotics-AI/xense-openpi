@@ -1,61 +1,89 @@
-# 天机双臂 + Wuji 双手部署（无 RTC）
+# 天机双臂 + Wuji 双手部署
 
 从 xense-openpi 仓库根目录运行 `python -m examples.bi_tianji_wuji.main`。
-`--args.run stamp-card` 选择盖章任务，`--args.run block-sort` 选择积木任务。
+`--args.run stamp-card` 选择盖章任务并开启 RTC，`--args.robot-recipe block-sort` 选择积木任务并使用同步推理。
 两者的手指字段顺序不同。程序在连接设备前核对已知训练配置和 `action_layout`，
 并检查服务器返回的配置名是否与 `expected_config` 一致。
 
 ## 上位机环境
 
-使用 `lerobot-xensehand` conda 环境及该仓库的硬件 SDK。
+在 `lerobot-xense` 环境运行离线测试。真机需要带有 `tianji_arm_wuji`、`wuji_retargeting`
+和硬件 SDK 的 LeRobot 分支，且 `TianjiArmWujiConfig` 须支持盖章 recipe 的 `wuji_control_mode`。
 不要用 openpi 的完整依赖覆盖上位机的 LeRobot 分支。
 客户端仅需本仓库的 `xense_client`、NumPy、Pillow、msgpack、websockets、tyro、PyYAML；
 recipe 解码还使用硬件环境中的 draccus。无需在上位机加载模型或安装训练依赖。
+
+盖章 recipe 已用 `lerobot-xensehand` 的 `fix/tianji-wuji-record` 分支
+（`bf6c1f1`）和对应的 Hand 2 URDF 做过离线配置与映射测试。
+如需安装，在该驱动仓库根目录和已创建的硬件环境中运行以下命令。
+先确认当前驱动版本适用于工位，安装时需要访问驱动的 SDK 子模块。
+
+```bash
+conda activate lerobot-xensehand
+bash ./setup_env.sh --install tianji wuji
+bash ./setup_env.sh --verify tianji wuji
+```
+
+在同一环境里安装本仓库的客户端依赖。
 
 ```bash
 conda activate lerobot-xensehand
 cd ~/xense-openpi  # 按上位机的实际路径调整
 python -m pip install -e ./packages/xense-client --no-deps
 python -m pip install 'tyro>=0.9.5' PyYAML 'websockets>=14' msgpack pillow
-python -c 'import lerobot; print(lerobot.__file__)'
+python -c 'import lerobot, xense_client; print(lerobot.__file__, xense_client.__file__)'
 python -m examples.bi_tianji_wuji.main --help
 ```
 
-`lerobot.__file__` 应位于上位机的 `lerobot-xensehand` 仓库。
+检查 `lerobot.__file__` 指向上位机实际使用的硬件分支。
+`xense_client` 应来自本仓库。如果环境同时安装了其他版本，可在仓库根目录执行
+`export PYTHONPATH="$PWD/packages/xense-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"`。
 配置文件解码和 `--help` 不连接硬件。
 
-## 盖章任务（1221）
+## 盖章任务（1228）
 
 在 GPU 服务器的仓库根目录启动策略服务。使用与 checkpoint 配套的
-`configs/_examples/pi05_base_bi_tianji_wuji_stamp_card_1221_h200.yaml`。
+`configs/_examples/pi05_base_bi_tianji_wuji_stamp_card_1228_h200.yaml`。
+盖章 RTC 要求训练和服务端的生效配置都启用 `model.enable_training_time_rtc: true`。
+同名的 `configs/` 文件优先于 `configs/_examples/`。启动服务时核对日志中的
+`Using training_time_rtc_sample_actions`。下面以本地 `checkpoints/49999` 为例，
+其他机器请把 `CKPT` 改为实际含 `params/` 和 `assets/` 的步数目录。权重和归一化文件需单独部署。
 
 ```bash
-uv run scripts/serve_policy.py --port 8000 policy:checkpoint \
-  --policy.config=pi05_base_bi_tianji_wuji_stamp_card_1221_h200 \
-  --policy.dir=checkpoints/pi05_base_bi_tianji_wuji_stamp_card_1221_h200/39999
+CKPT=checkpoints/49999
+test -d "$CKPT/params" && test -f "$CKPT/assets/Xense/tianji_wuji_stamp_card_20261225/norm_stats.json" && \
+  uv run scripts/serve_policy.py --port 8000 policy:checkpoint \
+    --policy.config=pi05_base_bi_tianji_wuji_stamp_card_1228_h200 \
+    --policy.dir="$CKPT"
 ```
 
 上位机使用相同版本的客户端和 `runs/stamp-card.yaml`。默认服务器为
 `192.168.50.87:8000`，可通过 `--args.host` 和 `--args.port` 覆盖。
-通用的 `--args.run dry-run` 使用积木配置。盖章任务请按以下方式检查。
+通用的 `--args.run dry-run` 使用积木配置。盖章任务请先用 `stamp-card-dry-run` 检查。
+它保留相同的模型、动作布局及 RTC 参数，每次请求允许 60 秒，给首次 JIT 编译留出时间。
+试跑 100 步后检查 `logs/bi_tianji_wuji_stamp_card_dry_run.log`，确认出现多次
+`RTC chunk`、动作形状为 `(50, 58)`，且预热后的 `frozen_steps` 大于零。
+保持策略服务运行，再启动正式推理。
 
 ```bash
 # 查看生效参数，不连接设备
 python -m examples.bi_tianji_wuji.main --args.run stamp-card --help
 
-# 连接真实设备并保持位置，只推理一块，不复位、不下发模型动作
-python -m examples.bi_tianji_wuji.main --args.run stamp-card \
-  --args.dry-run --args.no-reset-on-start --args.max-episode-steps 50
-```
+# 验证上位机驱动、相机配置与双手关节限位，不连接设备
+python - <<'PY'
+from examples.bi_tianji_wuji.recipe import load_robot_config
+from examples.bi_tianji_wuji.safety import load_finger_limits
 
-如果上位机已有 `action_layout: stamp-card`，但运行配置仍指向 1216，
-可以临时指定 1221 和录制数据中的完整任务指令。
+load_robot_config("stamp-card")
+print(len(load_finger_limits()), "joint limits")
+PY
 
-```bash
-python -m examples.bi_tianji_wuji.main --args.run stamp-card \
-  --args.dry-run --args.no-reset-on-start --args.max-episode-steps 50 \
-  --args.expected-config pi05_base_bi_tianji_wuji_stamp_card_1221_h200 \
-  --args.task "Take out the card paper, stamp it, and hand it over."
+# 连接真实设备并保持位置，运行 RTC 预热和跨块推理，不复位、不下发模型动作
+python -m examples.bi_tianji_wuji.main --args.run stamp-card-dry-run
+
+# 同步推理对照，仍会连接设备并保持位置
+python -m examples.bi_tianji_wuji.main --args.run stamp-card-dry-run \
+  --args.no-rtc-enabled --args.max-episode-steps 50
 ```
 
 正常运行默认先复位双臂和双手。
@@ -63,7 +91,7 @@ python -m examples.bi_tianji_wuji.main --args.run stamp-card \
 双腕相机手动曝光 20000 μs，增益 128。部署限速保留 0.5 m/s 和 1.0 rad/s，
 低于采集时的 1.0 m/s 和 3.14 rad/s。动作按数据集的 30 Hz 执行。
 
-正常执行前请确认工位安全。默认每次运行一个 episode，上限 18000 步。
+正常执行前请确认工位安全。默认每次运行一个 episode，可用 `--args.max-episode-steps` 限制总步数。
 加上 `--args.continuous` 后会忽略步数上限，持续执行到手动中断。每个动作块仍会检查双手 40 个关节的限位。
 
 ```bash
@@ -131,11 +159,11 @@ checkpoint 需包含 `params/` 及 `assets/Xense/TW-block-sort-0918/norm_stats.j
 python -m examples.bi_tianji_wuji.main --args.run dry-run --args.host SERVER_IP
 
 # 短程执行，开始前双臂及双手复位；每次只执行预测前 10 步
-python -m examples.bi_tianji_wuji.main --args.run block-sort --args.host SERVER_IP \
+python -m examples.bi_tianji_wuji.main --args.robot-recipe block-sort --args.host SERVER_IP \
   --args.action-horizon 10 --args.max-episode-steps 30
 
 # 正常执行
-python -m examples.bi_tianji_wuji.main --args.run block-sort --args.host SERVER_IP
+python -m examples.bi_tianji_wuji.main --args.robot-recipe block-sort --args.host SERVER_IP
 ```
 
 dry-run 仍连接并使能驱动：Wuji 底层会发送当前位置保持命令，因此不等同于断电或只读连接。
@@ -163,12 +191,20 @@ dry-run 仍连接并使能驱动：Wuji 底层会发送当前位置保持命令�
 - 服务端完成归一化、离散状态 token 化、delta 到 absolute 的恢复及 padding 裁剪
   （`use_delta_cartesian_actions: true`，TCP 18 维与手指 40 维均相对当前 state 做 delta）；
   上位机直接发送返回的绝对目标，不做额外 delta 累加或手指 0–1 裁剪。
-- 每次换块先调用天机 `cancel()`，让机械臂保持最后命令、结束流式控制，
-  双手由自身 worker 保持最后目标，然后读取新观测并等待推理。
-  请求默认超时 10 秒；超时关闭连接并结束本次运行，不尝试使用迟到响应。
-  不放宽驱动 0.5 秒命令 watchdog，不在推理等待期间重发旧轨迹。
-- 执行频率默认 30 Hz（与数据集 FPS 一致），每次执行 1–50 步，可用 `--args.action-horizon` 调整。
-  推理期间存在停顿，没有 RTC、预取或动作块融合；观测慢时也不会追赶式突发下发。
+- 盖章默认使用 RTC。预热时保持位置，执行时每步读取观测并以 30 Hz 为目标频率取出一条动作。
+  模型每块输出 50 步，`execution_horizon` 按协议传给服务端，不能改变模型的输出长度。
+  队列剩余 20 步（`action_queue_size_to_get_new_actions`）时开始后台预取。
+  前缀使用待执行的 58 维绝对目标，服务端按当前观测转换。预测延迟以动作步数计，
+  `default_delay` 为 4，`delay_margin` 为 2，默认不混合动作（`blend_steps: 0`）。
+  模型仅冻结前 `inference_delay` 步。当前训练配置的 `max_delay` 默认为 10，
+  训练覆盖 0–9 步。若日志里的 `estimated_delay_steps` 达到 10 或更大，请检查推理和网络延迟。
+  第二次预热从第一块的起始位置取前缀。正常换块时不调用 `cancel()`。
+  每次返回的 50×58 维动作块均检查限位和已冻结的前缀。校验失败、请求异常或队列耗尽时终止本轮。
+  查看日志中的 `frozen_steps` 可确认回传前缀已通过检查。首次请求没有前缀，值为 0。
+  dry-run 另记录每块的估计延迟、实际消耗步数及合并后的队列长度。
+- 关闭 RTC 后，每次换块先调用天机 `cancel()` 结束流式控制，双手保持最后目标，
+  再读取新观测并等待推理。`--args.action-horizon` 仅在此模式下控制每块执行的步数（1–50）。
+- 正式推理请求默认超时 10 秒，盖章试跑为 60 秒。控制循环不追赶补发，不放宽驱动 0.5 秒命令 watchdog。
 - `logs/bi_tianji_wuji.log` 追加记录配置、维度顺序、server metadata、
   推理耗时及每一步完整 58 维状态／动作；可用 `--args.log-file` 分开保存每次实验。
 

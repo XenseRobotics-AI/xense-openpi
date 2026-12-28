@@ -1,17 +1,20 @@
 from collections import deque
+from contextlib import nullcontext
 import math
 import threading
 import time
 from typing import override
 
-from lerobot.utils.robot_utils import get_logger
 import numpy as np
 
 from xense_client import base_policy as _base_policy
 from xense_client.action_queue import ActionQueue
 from xense_client.latency_tracker import LatencyTracker
+from xense_client.logger import get_logger
 
 logger = get_logger("RTCActionChunkBroker")
+_FAIL_FAST_STOP_TIMEOUT_S = 1.0
+_EMPTY_QUEUE = "RTCActionChunkBroker: Action queue is empty."
 
 
 class RTCActionChunkBroker(_base_policy.BasePolicy):
@@ -52,6 +55,8 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
             that jitter by a couple of control steps.
         delay_history_size: Number of past real delays tracked for the max.
         dry_run: If True, each infer() includes ``rtc_metrics`` (delay, round-trip ms, etc.).
+        fail_fast: Use a fresh broker per episode, start from the head of the
+            warmup chunk, and end the episode on inference failure or starvation.
     """
 
     def __init__(
@@ -67,6 +72,7 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         delay_history_size: int = 10,  # Number of recent delays tracked
         dry_run: bool = False,
         delta_state_dim: int = 0,
+        fail_fast: bool = False,
     ):
         self._policy = policy
         self._frequency_hz = frequency_hz
@@ -83,11 +89,15 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         self._action_queue = ActionQueue(rtc_enabled=rtc_enabled, blend_steps=blend_steps)
         self._latency_tracker = LatencyTracker()
         self._dry_run = dry_run
+        self._fail_fast = fail_fast
         self._metrics_lock = threading.Lock()
         self._last_inference_metrics: dict | None = None
         self._inference_seq = 0
         self._latest_obs: dict | None = None
-        self._latest_obs_lock = threading.Lock()
+        # In fail-fast mode this also serializes queue snapshots, pops, and
+        # merges with shutdown. The policy call runs outside this lock.
+        self._state_lock = threading.Lock()
+        self._failure: BaseException | None = None
 
         # Track last real_delay (kept for metrics/logging).
         self._last_real_delay: int | None = None
@@ -110,23 +120,56 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
             self._thread_started = True
             logger.info("RTCActionChunkBroker background thread started")
 
+    def _submit_observation(self, obs: dict) -> None:
+        with self._state_lock:
+            if self._fail_fast:
+                self._raise_if_unavailable()
+            self._start_thread_if_needed()
+            self._latest_obs = obs
+
+    def _raise_if_unavailable(self) -> None:
+        # Caller holds _state_lock.
+        if self._failure is not None:
+            raise self._failure
+        if self._stop_event.is_set():
+            raise RuntimeError("RTCActionChunkBroker has stopped. Use a new broker.")
+
+    def _fail(self, error: BaseException) -> None:
+        # Caller holds _state_lock. Preserve the first terminal outcome.
+        if not self._stop_event.is_set():
+            self._failure = error
+            self._stop_event.set()
+            self._first_inference_done.set()
+
     def _get_actions_loop(self):
         while not self._stop_event.is_set():
             try:
                 # Check if we need more actions
                 if self._action_queue.qsize() <= self._action_queue_size_to_get_new_actions:
-                    # Get latest observation
-                    with self._latest_obs_lock:
+                    current_time = time.perf_counter()
+                    with self._state_lock:
+                        if self._fail_fast and self._stop_event.is_set():
+                            return
                         obs = self._latest_obs
+                        if self._fail_fast:
+                            action_index_before_inference = self._action_queue.get_action_index()
+                            if self._warmup_done:
+                                current_qsize = self._action_queue.qsize()
+                                remaining = self._action_queue.get_left_over(
+                                    fixed_length=self._action_queue_size_to_get_new_actions
+                                )
+                                if remaining is None or len(remaining) == 0:
+                                    raise RuntimeError(_EMPTY_QUEUE)
+                                prev_chunk_left_over = remaining.copy()
 
                     if obs is None:
                         # No observation yet, wait a bit
                         time.sleep(0.001)
                         continue
 
-                    # Prepare for inference
-                    current_time = time.perf_counter()
-                    action_index_before_inference = self._action_queue.get_action_index()
+                    if not self._fail_fast:
+                        current_time = time.perf_counter()
+                        action_index_before_inference = self._action_queue.get_action_index()
 
                     # Snapshot of the prefix region we send to the model, used
                     # after inference to verify the frozen-prefix invariant.
@@ -146,11 +189,14 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                             )
                         else:
                             # ===== WARMUP PHASE 2: Second inference (with prev_chunk from phase 1) =====
-                            # Use last N actions from warmup result as prev_chunk_left_over
-                            # This ensures consistent shape for JAX JIT
-                            prev_chunk_left_over = self._warmup_prev_chunk[
-                                -self._action_queue_size_to_get_new_actions :
-                            ]
+                            prefix_length = self._action_queue_size_to_get_new_actions
+                            if self._fail_fast:
+                                # No actions have run during warmup, so begin at frame zero.
+                                prev_chunk_left_over = self._warmup_prev_chunk[:prefix_length].copy()
+                                if len(prev_chunk_left_over) == 0:
+                                    raise RuntimeError("RTCActionChunkBroker: No prefix for the second warmup.")
+                            else:
+                                prev_chunk_left_over = self._warmup_prev_chunk[-prefix_length:]
                             estimated_delay_steps = self._default_delay
                             logger.info(
                                 f"🔥 WARMUP Phase 2: Second inference with prev_chunk. "
@@ -179,16 +225,17 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                         # The model will pad with zeros if the prefix is too short, so
                         # estimated_delay must not exceed qsize or we'd freeze zero
                         # actions as prefix.
-                        current_qsize = self._action_queue.qsize()
+                        if not self._fail_fast:
+                            current_qsize = self._action_queue.qsize()
                         if current_qsize > 0:
                             estimated_delay_steps = min(estimated_delay_steps, current_qsize)
                         estimated_delay_steps = max(0, estimated_delay_steps)
 
-                        # Get leftover actions for RTC guidance
-                        # Use fixed_length to prevent JAX recompilation on shape changes
-                        prev_chunk_left_over = self._action_queue.get_left_over(
-                            fixed_length=self._action_queue_size_to_get_new_actions
-                        )
+                        if not self._fail_fast:
+                            # Fixed length keeps the JAX shape stable across requests.
+                            prev_chunk_left_over = self._action_queue.get_left_over(
+                                fixed_length=self._action_queue_size_to_get_new_actions
+                            )
                         logger.info(
                             f"RTC: Starting inference. Queue size: {current_qsize}, "
                             f"estimated_delay={estimated_delay_steps} "
@@ -210,12 +257,16 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                             if n_pref > 0:
                                 prefix_sent = prev_chunk_left_over[:n_pref].copy()
 
+                    if self._fail_fast and self._stop_event.is_set():
+                        return
                     results = self._policy.infer(
                         obs,
                         prev_chunk_left_over=prev_chunk_left_over,
                         inference_delay=estimated_delay_steps,
                         execution_horizon=self._execution_horizon,
                     )
+                    if self._fail_fast and self._stop_event.is_set():
+                        return
 
                     # Calculate actual latency for next time
                     latency = time.perf_counter() - current_time
@@ -226,8 +277,12 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                     processed_actions = results.get("actions")
 
                     if processed_actions is None:
+                        if self._fail_fast:
+                            raise RuntimeError("Policy returned no 'actions' key")
                         logger.error("Policy returned no 'actions' key")
                         continue
+                    if self._fail_fast and len(processed_actions) == 0:
+                        raise RuntimeError("Policy returned an empty action chunk")
 
                     # RTC guidance now uses the same action space that is
                     # actually executed on the robot. The policy server
@@ -296,13 +351,16 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                         )
 
                     merge_start = time.perf_counter()
-                    real_delay_before_merge = self._action_queue.get_action_index() - action_index_before_inference
-                    self._action_queue.merge(
-                        new_original_actions=queued_actions,
-                        new_processed_actions=processed_actions,
-                        estimated_delay=estimated_delay_steps,
-                        action_index_before_inference=action_index_before_inference,
-                    )
+                    with self._state_lock if self._fail_fast else nullcontext():
+                        if self._fail_fast and self._stop_event.is_set():
+                            return
+                        real_delay_before_merge = self._action_queue.get_action_index() - action_index_before_inference
+                        self._action_queue.merge(
+                            new_original_actions=queued_actions,
+                            new_processed_actions=processed_actions,
+                            estimated_delay=estimated_delay_steps,
+                            action_index_before_inference=action_index_before_inference,
+                        )
                     merge_ms = (time.perf_counter() - merge_start) * 1000
                     logger.info(f"RTC: Merge total time: {merge_ms:.2f}ms")
 
@@ -358,31 +416,49 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
                     # Sleep to prevent busy waiting
                     time.sleep(0.001)
 
-            except Exception as e:
+            except BaseException as e:
+                if self._fail_fast:
+                    with self._state_lock:
+                        self._fail(e)
+                    return
+                if not isinstance(e, Exception):
+                    raise
                 logger.error(f"Error in RTC background thread: {e}")
                 time.sleep(0.1)
 
+    def _wait_for_first_inference(self, timeout_message: str) -> None:
+        if not self._first_inference_done.wait(timeout=120.0):
+            error = RuntimeError(timeout_message)
+            if self._fail_fast:
+                with self._state_lock:
+                    self._raise_if_unavailable()
+                    self._fail(error)
+            raise error
+
     @override
     def infer(self, obs: dict) -> dict:
-        self._start_thread_if_needed()
-
-        # Update latest observation for the background thread
-        with self._latest_obs_lock:
-            self._latest_obs = obs
+        self._submit_observation(obs)
 
         # Wait for first inference to complete (handles JIT compilation delay)
         if not self._first_inference_done.is_set():
             logger.info("Waiting for first inference to complete (JIT compilation)...")
-            # Wait up to 120 seconds for first inference (JIT can be slow)
-            if not self._first_inference_done.wait(timeout=120.0):
-                raise RuntimeError(
-                    "RTCActionChunkBroker: Timeout waiting for first inference. "
-                    "Check if the policy server is running and responsive."
-                )
+            self._wait_for_first_inference(
+                "RTCActionChunkBroker: Timeout waiting for first inference. "
+                "Check if the policy server is running and responsive."
+            )
             logger.info("First inference done, proceeding with action queue")
 
         # Get action from queue
-        action = self._action_queue.get()
+        if self._fail_fast:
+            with self._state_lock:
+                self._raise_if_unavailable()
+                if self._action_queue.empty():
+                    error = RuntimeError(_EMPTY_QUEUE)
+                    self._fail(error)
+                    raise error
+                action = self._action_queue.get()
+        else:
+            action = self._action_queue.get()
 
         if action is None:
             # Queue empty after first inference - this shouldn't happen often
@@ -395,7 +471,7 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
 
             if action is None:
                 logger.error("Action queue empty after waiting!")
-                raise RuntimeError("RTCActionChunkBroker: Action queue is empty.")
+                raise RuntimeError(_EMPTY_QUEUE)
 
         # Return in the format expected by the agent (dict)
         out: dict = {"actions": action}
@@ -408,6 +484,11 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
 
     @override
     def reset(self) -> None:
+        if self._fail_fast:
+            with self._state_lock:
+                self._raise_if_unavailable()
+                if self._thread_started:
+                    raise RuntimeError("RTCActionChunkBroker is active. Use a new broker for the next episode.")
         self._policy.reset()
         # Clear the action queue for next episode
         self._action_queue.clear()
@@ -420,7 +501,7 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
         # Reset warmup state for next episode
         self._warmup_done = False
         self._warmup_prev_chunk = None
-        with self._latest_obs_lock:
+        with self._state_lock:
             self._latest_obs = None
 
     @override
@@ -439,20 +520,25 @@ class RTCActionChunkBroker(_base_policy.BasePolicy):
             obs: A real observation from the environment.
         """
         logger.info("Pre-episode warmup: starting JIT compilation...")
-        self._start_thread_if_needed()
-
-        # Feed the observation so the background thread can begin inference.
-        with self._latest_obs_lock:
-            self._latest_obs = obs
+        self._submit_observation(obs)
 
         # Block until Phase 1 (JIT) + Phase 2 (prev_chunk shape) both finish.
-        if not self._first_inference_done.wait(timeout=120.0):
-            raise RuntimeError(
-                "RTCActionChunkBroker.warmup(): Timed out waiting for JIT compilation. Is the policy server running?"
-            )
+        self._wait_for_first_inference(
+            "RTCActionChunkBroker.warmup(): Timed out waiting for JIT compilation. Is the policy server running?"
+        )
+        if self._fail_fast:
+            with self._state_lock:
+                self._raise_if_unavailable()
         logger.info("Pre-episode warmup complete. First control step will have no JIT delay.")
 
-    def stop(self):
-        self._stop_event.set()
+    def stop(self) -> None:
+        if self._fail_fast:
+            with self._state_lock:
+                self._stop_event.set()
+                self._first_inference_done.set()
+        else:
+            self._stop_event.set()
         if self._thread.is_alive():
-            self._thread.join()
+            self._thread.join(timeout=_FAIL_FAST_STOP_TIMEOUT_S if self._fail_fast else None)
+            if self._thread.is_alive():
+                raise TimeoutError("RTCActionChunkBroker thread is still running. Do not reuse its policy connection.")

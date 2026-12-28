@@ -9,7 +9,7 @@ model:
   action_horizon: 50
   # Leave headroom for the prompt and 58 discretised state values.
   max_token_len: 256
-  enable_training_time_rtc: false
+  enable_training_time_rtc: true
   batch_image_views: true
 weight_loader:
   type: WujiWeightLoader
@@ -20,9 +20,9 @@ weight_loader:
 ema_decay: null
 data:
   type: LeRobotBiTianjiWujiDataConfig
-  repo_id: Xense/tianji_wuji_stamp_card_20261221
+  repo_id: Xense/tianji_wuji_stamp_card_20261225
   base_config:
-    dataset_root: /home/user6/data/vertax42/cache/huggingface/lerobot/Xense/tianji_wuji_stamp_card_20261221
+    dataset_root: /home/user6/data/vertax42/cache/huggingface/lerobot/Xense/tianji_wuji_stamp_card_20261225
     prompt_from_task: true
     # The model uses the head and two wrist RGB streams, not depth or tactile data.
     depth: false

@@ -1,8 +1,12 @@
 """Offline contract and lifecycle checks for the Tianji/Wuji client; these tests never connect hardware."""
 
+from concurrent.futures import Future
+from concurrent.futures import wait
 import dataclasses
 from importlib.util import find_spec
 import sys
+from threading import Event
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +24,7 @@ from examples.bi_tianji_wuji.main import Args
 from examples.bi_tianji_wuji.main import run_episode
 from examples.bi_tianji_wuji.schema import ACTION_KEYS
 from examples.bi_tianji_wuji.schema import CAMERAS
+from examples.bi_tianji_wuji.schema import STAMP_CARD_ACTION_KEYS
 from examples.bi_tianji_wuji.schema import action_to_dict
 from examples.bi_tianji_wuji.schema import state_from_observation
 from examples.bi_tianji_wuji.schema import validate_actions
@@ -178,6 +183,7 @@ def test_continuous_mode_runs_past_step_limit_until_interrupted(monkeypatch):
         [
             "--args.run",
             "stamp-card",
+            "--args.no-rtc-enabled",
             "--args.continuous",
             "--args.max-episode-steps",
             "1",
@@ -243,17 +249,19 @@ def test_bad_chunk_never_partially_executes(failure):
 
 
 @pytest.mark.parametrize("name", ["block-sort", "dry-run", "stamp-card"])
-def test_run_yaml_and_cli_override(name):
+def test_recipe_or_run_and_cli_override(name):
+    selector = "--args.robot-recipe" if name == "block-sort" else "--args.run"
     args = run_config.cli(
         lambda args: args,
         Args,
         RUNS_DIR,
-        ["--args.run", name, "--args.host", "server", "--args.max-episode-steps", "7"],
+        [selector, name, "--args.host", "server", "--args.max-episode-steps", "7"],
     )
     args.validate()
     assert args.host == "server"
     assert args.max_episode_steps == 7
     assert args.dry_run == (name == "dry-run")
+    assert args.rtc_enabled == (name == "stamp-card")
 
 
 def test_stamp_card_limits_follow_recorded_joint_names():
@@ -272,11 +280,19 @@ def test_stamp_card_limits_follow_recorded_joint_names():
 def test_stamp_card_recording_settings():
     args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
     args.validate()
-    assert args.expected_config == "pi05_base_bi_tianji_wuji_stamp_card_1221_h200"
+    assert args.expected_config == "pi05_base_bi_tianji_wuji_stamp_card_1228_h200"
+    assert entry.TRAIN_CONFIG_LAYOUTS[args.expected_config] == args.action_layout
+    config_path = RUNS_DIR.parents[2] / "configs" / "_examples" / f"{args.expected_config}.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    assert config["model"]["enable_training_time_rtc"] is True
+    assert config["model"]["action_horizon"] == args.execution_horizon
+    assert config["data"]["default_prompt"] == args.task
     assert args.action_layout == args.robot_recipe == "stamp-card"
     assert args.task == "Take out the card paper, stamp it, and hand it over."
     assert (args.runtime_hz, args.action_horizon) == (30, 50)
-    assert args.max_episode_steps == 18000
+    assert args.max_episode_steps == Args().max_episode_steps
+    assert (args.execution_horizon, args.action_queue_size_to_get_new_actions) == (50, 20)
+    assert (args.default_delay, args.delay_margin, args.blend_steps) == (4, 2, 0)
     assert not args.continuous
     bench = yaml.safe_load((recipe.RECIPES_DIR / "stamp-card.yaml").read_text())["robot"]
     assert bench["control_hz"] == 60
@@ -295,7 +311,7 @@ def test_stamp_card_recording_settings():
 
 def test_stamp_card_run_uses_recorded_order_for_inference_and_commands(monkeypatch, tmp_path):
     args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
-    args = dataclasses.replace(args, max_episode_steps=1, log_file=str(tmp_path / "stamp.log"))
+    args = dataclasses.replace(args, rtc_enabled=False, max_episode_steps=1, log_file=str(tmp_path / "stamp.log"))
     robot = fake_robot()
     raw = robot.get_observation()
     chunk = valid_chunk()
@@ -356,6 +372,7 @@ def test_invalid_settings(field, value):
         ("pi05_base_bi_tianji_wuji_stamp_card_1120_h200", "block-sort"),
         ("pi05_base_bi_tianji_wuji_stamp_card_1216_h200", "block-sort"),
         ("pi05_base_bi_tianji_wuji_stamp_card_1221_h200", "block-sort"),
+        ("pi05_base_bi_tianji_wuji_stamp_card_1228_h200", "block-sort"),
         (entry.TRAIN_CONFIG, "stamp-card"),
     ],
 )
@@ -395,4 +412,293 @@ def test_main_cleans_partial_connection_and_rejects_wrong_server(monkeypatch, tm
     with pytest.raises(ValueError, match="Wrong policy"):
         entry.main(args)
     robot.connect.assert_not_called()
+    policy.disconnect.assert_called_once()
+
+
+def test_stamp_card_dry_run_uses_same_rtc_policy_without_motion():
+    live = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    dry = run_config.cli(entry.main, Args, RUNS_DIR, ["--args.run", "stamp-card-dry-run"])
+    dry.validate()
+    assert not live.dry_run
+    assert live.reset_on_start
+    assert dry == dataclasses.replace(
+        live,
+        run="stamp-card-dry-run",
+        dry_run=True,
+        reset_on_start=False,
+        inference_timeout_s=60,
+        max_episode_steps=100,
+        log_file="logs/bi_tianji_wuji_stamp_card_dry_run.log",
+    )
+
+
+def test_stamp_card_enables_rtc_and_cli_can_disable_it():
+    argv = ["--args.run", "stamp-card"]
+    assert run_config.load_defaults(Args, RUNS_DIR, argv).rtc_enabled is True
+    args = run_config.cli(entry.main, Args, RUNS_DIR, [*argv, "--args.no-rtc-enabled"])
+    args.validate()
+    assert args.rtc_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("rtc_enabled", "false"),
+        ("execution_horizon", 51),
+        ("action_queue_size_to_get_new_actions", 50),
+        ("default_delay", 21),
+        ("delay_margin", -1),
+        ("blend_steps", True),
+    ],
+)
+def test_invalid_rtc_settings_fail_before_connect(field, value):
+    args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    with pytest.raises(ValueError, match=field):
+        entry.main(dataclasses.replace(args, **{field: value}))
+
+
+@pytest.fixture
+def rtc_calls(monkeypatch):
+    from xense_client.rtc_action_chunk_broker import RTCActionChunkBroker
+
+    calls = SimpleNamespace(brokers=[], warmup=[], infer=[], stopped=[])
+    warmup = RTCActionChunkBroker.warmup
+    infer = RTCActionChunkBroker.infer
+    stop = RTCActionChunkBroker.stop
+
+    def record_warmup(broker, obs):
+        calls.brokers.append(broker)
+        calls.warmup.append(obs["state"].copy())
+        return warmup(broker, obs)
+
+    def record_infer(broker, obs):
+        calls.infer.append(obs["state"].copy())
+        return infer(broker, obs)
+
+    def record_stop(broker):
+        stop(broker)
+        calls.stopped.append(broker)
+
+    monkeypatch.setattr(RTCActionChunkBroker, "warmup", record_warmup)
+    monkeypatch.setattr(RTCActionChunkBroker, "infer", record_infer)
+    monkeypatch.setattr(RTCActionChunkBroker, "stop", record_stop)
+    yield calls
+    for broker in calls.brokers:
+        if broker not in calls.stopped:
+            run_rtc_bounded(stop, broker)
+
+
+def run_rtc_bounded(run, *args):
+    # Keep pytest bounded even if an RTC startup error leaves a broker waiter blocked.
+    result = Future()
+
+    def execute():
+        try:
+            result.set_result(run(*args))
+        except BaseException as error:
+            result.set_exception(error)
+
+    Thread(target=execute, daemon=True).start()
+    done, _ = wait([result], timeout=4)
+    assert result in done, "RTC operation did not finish within four seconds"
+    result.result()
+
+
+def rtc_chunk(start):
+    actions = valid_chunk()
+    actions[:, 0] = start + np.arange(len(actions)) / 100
+    actions[:, 18:] = np.arange(40) / 1000
+    return actions
+
+
+def echo_rtc_prefix(chunk, prefix, delay):
+    actions = chunk.copy()
+    if prefix is not None and len(prefix):
+        actions[:delay] = prefix[:delay]
+    return actions
+
+
+def rtc_args(**overrides):
+    args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    return dataclasses.replace(
+        args, action_queue_size_to_get_new_actions=2, default_delay=1, delay_margin=1, **overrides
+    )
+
+
+def test_rtc_new_episode_after_interrupt_starts_with_an_empty_queue(rtc_calls):
+    args = rtc_args(runtime_hz=120, max_episode_steps=1, continuous=True)
+    env = Mock()
+    env.get_observation.return_value = {"state": np.zeros(58)}
+    env.validate_chunk.side_effect = safety.ChunkLimits(STAMP_CARD_ACTION_KEYS).validate
+    env.apply_action.side_effect = [None, KeyboardInterrupt(), None]
+    policy = Mock()
+    policy.infer.side_effect = [{"actions": rtc_chunk(start)} for start in (0.1, 0.1, 0.3, 0.3)]
+    with pytest.raises(KeyboardInterrupt):
+        run_rtc_bounded(run_episode, env, policy, args)
+    assert env.hold.call_count == 2
+    run_rtc_bounded(run_episode, env, policy, dataclasses.replace(args, continuous=False))
+    assert len(rtc_calls.brokers) == 2
+    assert rtc_calls.brokers[0] is not rtc_calls.brokers[1]
+    assert rtc_calls.stopped == rtc_calls.brokers
+    assert policy.infer.call_args_list[2].kwargs["prev_chunk_left_over"] is None
+    np.testing.assert_array_equal(env.apply_action.call_args.args[0], rtc_chunk(0.3)[0])
+
+
+def test_rtc_warmup_and_absolute_prefix_with_fresh_observations_across_refill(monkeypatch, rtc_calls):
+    from xense_client.action_queue import ActionQueue
+
+    args = rtc_args(runtime_hz=120, max_episode_steps=53)
+    priming, initial, refill = (rtc_chunk(start) for start in (0.1, 0.6, 1.1))
+    refill_requested = Event()
+    action_during_refill = Event()
+    refill_merged = Event()
+    reads, applied, holds, requests = [], [], [], []
+    env = Mock()
+    env.validate_chunk.side_effect = safety.ChunkLimits(STAMP_CARD_ACTION_KEYS).validate
+    merge = ActionQueue.merge
+
+    def signal_after_merge(queue, *args, **kwargs):
+        merge(queue, *args, **kwargs)
+        if action_during_refill.is_set():
+            refill_merged.set()
+
+    monkeypatch.setattr(ActionQueue, "merge", signal_after_merge)
+
+    def observe(prompt):
+        assert prompt == args.task
+        assert len(reads) <= len(applied) + 1
+        if len(applied) == 48:
+            assert refill_requested.wait(timeout=2), "RTC did not request a refill before exhausting the queue"
+        if len(applied) == 49:
+            assert refill_merged.wait(timeout=2), "RTC did not merge the refill after executing an old action"
+        state = valid_chunk(1)[0]
+        state[0] = 100 + len(reads)
+        reads.append(state)
+        return {"state": state, "prompt": prompt}
+
+    def infer(obs, *, prev_chunk_left_over, inference_delay, **_):
+        prefix = None if prev_chunk_left_over is None else prev_chunk_left_over.copy()
+        requests.append((obs["state"].copy(), prefix, inference_delay, len(applied)))
+        if len(requests) == 3:
+            refill_requested.set()
+            assert action_during_refill.wait(timeout=2), "RTC stopped consuming while inference was in flight"
+        chunk = (priming, initial, refill)[len(requests) - 1]
+        return {"actions": echo_rtc_prefix(chunk, prefix, inference_delay)}
+
+    def apply(action):
+        applied.append(action.copy())
+        if len(applied) == 49:
+            action_during_refill.set()
+
+    env.get_observation.side_effect = observe
+    env.apply_action.side_effect = apply
+    env.hold.side_effect = lambda: holds.append(len(applied))
+    policy = Mock(infer=infer)
+    run_rtc_bounded(run_episode, env, policy, args)
+
+    policy.reset.assert_called_once()
+    env.reset.assert_called_once()
+    assert len(rtc_calls.brokers) == 1
+    assert rtc_calls.stopped == rtc_calls.brokers
+    np.testing.assert_array_equal(rtc_calls.warmup, reads[:1])
+    np.testing.assert_array_equal(rtc_calls.infer, reads[1:])
+    assert len(rtc_calls.infer) == len(applied) == args.max_episode_steps
+    assert holds[-1] == len(applied)
+    assert set(holds) <= {0, len(applied)}
+    assert len(requests) == 3
+    assert requests[0][1] is None
+    assert requests[0][2] == requests[1][2] == args.default_delay
+    assert requests[0][3] == requests[1][3] == 0
+    np.testing.assert_array_equal([request[0] for request in requests[:2]], [reads[0], reads[0]])
+    np.testing.assert_array_equal(requests[1][1], priming[:2])
+    np.testing.assert_array_equal(applied[0], priming[0])
+    refill_state, prefix, delay, applied_count = requests[2]
+    assert delay == 2
+    assert 0 < applied_count <= 48
+    assert refill_state[0] > reads[0][0]
+    np.testing.assert_array_equal(prefix, initial[-2:])
+    np.testing.assert_array_equal(applied, np.concatenate([priming[:1], initial[1:], refill[2:5]]))
+
+
+@pytest.mark.parametrize(
+    ("scenario", "during_refill"),
+    [
+        ("dry-run", False),
+        ("prefix-mismatch", False),
+        ("short", False),
+        ("invalid-tail", False),
+        ("timeout", False),
+        ("invalid-tail", True),
+        ("timeout", True),
+    ],
+)
+def test_rtc_main_dry_run_and_failure_cleanup(monkeypatch, tmp_path, rtc_calls, scenario, during_refill):
+    args = rtc_args(
+        dry_run=scenario == "dry-run",
+        runtime_hz=120,
+        max_episode_steps=53 if during_refill else 1,
+        log_file=str(tmp_path / "rtc.log"),
+    )
+    robot = fake_robot()
+    priming = rtc_chunk(0.1)
+    initial = rtc_chunk(0.6)
+    bad_chunk = rtc_chunk(1.1)
+    bad_chunk[-1, 23] = 35
+    outcomes = [priming, initial] if during_refill else [priming]
+    outcomes.append(bad_chunk if scenario == "invalid-tail" else initial)
+
+    def infer(obs, *, prev_chunk_left_over=None, inference_delay=0, **_):
+        index = policy.infer.call_count - 1
+        final_request = index == len(outcomes) - 1
+        if final_request and scenario == "timeout":
+            raise TimeoutError("policy receive timed out")
+        actions = echo_rtc_prefix(outcomes[index], prev_chunk_left_over, inference_delay)
+        if final_request and scenario == "prefix-mismatch":
+            actions[0, 0] += 0.25
+        if final_request and scenario == "short":
+            actions = actions[:-1]
+        return {"actions": actions}
+
+    policy = Mock(
+        get_server_metadata=Mock(return_value={"config": args.expected_config}),
+        infer=Mock(side_effect=infer),
+    )
+
+    def disconnect_policy():
+        assert len(rtc_calls.stopped) == 1
+
+    policy.disconnect.side_effect = disconnect_policy
+    monkeypatch.setitem(sys.modules, "lerobot.robots.tianji_arm_wuji", SimpleNamespace(TianjiArmWuji=lambda _: robot))
+    monkeypatch.setattr(recipe, "load_robot_config", lambda _: SimpleNamespace(command_timeout_s=0.5))
+    monkeypatch.setitem(
+        sys.modules, "xense_client.websocket_client_policy", SimpleNamespace(WebsocketClientPolicy=lambda **_: policy)
+    )
+
+    if scenario == "dry-run":
+        run_rtc_bounded(entry.main, args)
+        assert len(rtc_calls.infer) == 1
+        robot.start_reset_to_initial_position.assert_not_called()
+        robot.cancel.assert_not_called()
+    else:
+        error, message = {
+            "timeout": (TimeoutError, "policy receive timed out"),
+            "invalid-tail": (ValueError, r"step=49, l_index_finger_mcp_abd\.pos=35"),
+            "prefix-mismatch": ((ValueError, RuntimeError), r"(?i)prefix"),
+            "short": (ValueError, r"\(49, 58\)"),
+        }[scenario]
+        with pytest.raises(error, match=message):
+            run_rtc_bounded(entry.main, args)
+        robot.cancel.assert_called()
+
+    assert len(rtc_calls.warmup) == len(rtc_calls.brokers) == 1
+    assert rtc_calls.stopped == rtc_calls.brokers
+    assert policy.infer.call_count == len(outcomes)
+    if during_refill:
+        sent = [[call.args[0][key] for key in STAMP_CARD_ACTION_KEYS] for call in robot.send_action.call_args_list]
+        assert 0 < len(sent) <= len(initial)
+        accepted = np.concatenate([priming[:1], initial[1:]])
+        np.testing.assert_array_equal(sent, accepted[: len(sent)])
+    else:
+        robot.send_action.assert_not_called()
+    robot.disconnect.assert_called_once()
     policy.disconnect.assert_called_once()
