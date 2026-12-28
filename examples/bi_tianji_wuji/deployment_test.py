@@ -415,6 +415,21 @@ def test_main_cleans_partial_connection_and_rejects_wrong_server(monkeypatch, tm
     policy.disconnect.assert_called_once()
 
 
+def test_incompatible_rtc_broker_rejected_before_connect(monkeypatch, tmp_path):
+    from xense_client import rtc_action_chunk_broker
+
+    class LegacyBroker:
+        def __init__(self, policy):
+            self.policy = policy
+
+    monkeypatch.setattr(rtc_action_chunk_broker, "RTCActionChunkBroker", LegacyBroker)
+    monkeypatch.setitem(sys.modules, "lerobot.robots.tianji_arm_wuji", None)
+    monkeypatch.setitem(sys.modules, "xense_client.websocket_client_policy", None)
+    args = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
+    with pytest.raises(RuntimeError, match="missing fail_fast"):
+        entry.main(dataclasses.replace(args, log_file=str(tmp_path / "startup.log")))
+
+
 def test_stamp_card_dry_run_uses_same_rtc_policy_without_motion():
     live = run_config.load_defaults(Args, RUNS_DIR, ["--args.run", "stamp-card"])
     dry = run_config.cli(entry.main, Args, RUNS_DIR, ["--args.run", "stamp-card-dry-run"])

@@ -24,20 +24,21 @@ bash ./setup_env.sh --install tianji wuji
 bash ./setup_env.sh --verify tianji wuji
 ```
 
-在同一环境里安装本仓库的客户端依赖。
+在同一环境里安装客户端依赖。天机命令行入口会优先使用本仓库的
+`packages/xense-client/src`，无需替换共享环境中其他项目安装的 `xense_client`。
 
 ```bash
 conda activate lerobot-xensehand
 cd ~/xense-openpi  # 按上位机的实际路径调整
-python -m pip install -e ./packages/xense-client --no-deps
 python -m pip install 'tyro>=0.9.5' PyYAML 'websockets>=14' msgpack pillow
-python -c 'import lerobot, xense_client; print(lerobot.__file__, xense_client.__file__)'
+python -c 'import lerobot; print(lerobot.__file__)'
 python -m examples.bi_tianji_wuji.main --help
 ```
 
 检查 `lerobot.__file__` 指向上位机实际使用的硬件分支。
-`xense_client` 应来自本仓库。如果环境同时安装了其他版本，可在仓库根目录执行
-`export PYTHONPATH="$PWD/packages/xense-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"`。
+RTC 启动日志中的 `RTC broker` 应指向本仓库的 `rtc_action_chunk_broker.py`。
+程序会在连接服务器和设备前检查 `fail_fast` 参数。单独运行测试或导入模块时，
+可用 `PYTHONPATH="$PWD/packages/xense-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -q examples/bi_tianji_wuji`。
 配置文件解码和 `--help` 不连接硬件。
 
 ## 盖章任务（1228）

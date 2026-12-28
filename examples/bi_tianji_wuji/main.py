@@ -7,9 +7,11 @@ Run files select the policy config, task and dataset field order. See README.md.
 # Hardware imports stay lazy so --help works offline.
 
 from dataclasses import dataclass
+import inspect
 import logging
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Literal
 
@@ -280,6 +282,17 @@ def main(args: Args) -> None:
     logger.info("Settings: %s", args)
     logger.info("State/action field order: %s", get_action_keys(args.action_layout))
 
+    if args.rtc_enabled:
+        from xense_client.rtc_action_chunk_broker import RTCActionChunkBroker
+
+        broker_path = inspect.getfile(RTCActionChunkBroker)
+        logger.info("RTC broker: %s", broker_path)
+        if "fail_fast" not in inspect.signature(RTCActionChunkBroker).parameters:
+            raise RuntimeError(
+                f"Incompatible RTC broker at {broker_path} (missing fail_fast). "
+                "Start a fresh Python process using this checkout's packages/xense-client/src."
+            )
+
     # Lazy imports keep --help and schema tests usable without hardware SDKs.
     from lerobot.robots.tianji_arm_wuji import TianjiArmWuji
     from xense_client.websocket_client_policy import WebsocketClientPolicy
@@ -333,4 +346,9 @@ def main(args: Args) -> None:
 
 
 if __name__ == "__main__":
+    # Shared robot environments can have another project's editable xense_client.
+    # Prefer the matching checkout only for this CLI, before importing any client modules.
+    client_src = Path(__file__).resolve().parents[2] / "packages" / "xense-client" / "src"
+    if (client_src / "xense_client").is_dir():
+        sys.path.insert(0, str(client_src))
     main(run_config.cli(main, Args, RUNS_DIR))
